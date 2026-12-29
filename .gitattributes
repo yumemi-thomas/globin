@@ -1,0 +1,11 @@
+# Collapse generated files in GitHub diffs. Review the generators in scripts/.
+src/steps.blood linguist-generated
+src/tables.blood linguist-generated
+src/properties.blood linguist-generated
+src/unicode.blood linguist-generated
+include/globin_abi.h linguist-generated
+include/globin_tags.h linguist-generated
+docs/benchmarks/*.svg linguist-generated
+docs/cases.jsonl linguist-generated
+docs/examples.json linguist-generated
+docs/schema.json linguist-generated
