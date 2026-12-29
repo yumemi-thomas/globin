@@ -3,8 +3,7 @@
 Globin parses one UTF-8 source with one explicit language and goal. The
 [executable matrix](cases.md) and [exact sources and verdicts](cases.jsonl)
 are a compact regression contract. Each row has a positive example, a
-negative example, or both. The larger upstream suites cover combinations
-outside this contract. Passing the examples alone cannot establish full
+negative example, or both. Passing these examples does not establish full
 language conformance.
 
 ## Selecting a grammar

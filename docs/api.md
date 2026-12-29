@@ -7,7 +7,7 @@ error. It never executes input, loads imports or reads a project configuration.
 ## Command line
 
 ```sh
-bash build.sh test
+bash build.sh cli
 printf '%s\n' 'export const view = <b title="x&amp;">{42}</b>' |
   .work/bin/globin --lang tsx --check --attach --json -
 .work/bin/globin --check lib.ts app.jsx types.d.ts
@@ -248,8 +248,9 @@ clang -std=c11 -O3 -Iinclude examples/values.c .work/bin/libglobin.a -o .work/bi
 ```
 
 Include [globin.h](../include/globin.h). This wrapper includes the generated
-ABI, the [kind and diagnostic names](../include/globin_tags.h) and
-[borrowed value view](../include/globin_values.h) and [editor](../include/globin_edit.h). The tested ABI is 64-bit
+ABI, the [kind and diagnostic names](../include/globin_tags.h), the
+[borrowed value view](../include/globin_values.h) and the
+[editor](../include/globin_edit.h). The tested ABI is 64-bit
 Apple arm64. Combine one language and one goal with `GLOBIN_CHECK` and/or
 `GLOBIN_ATTACH` as needed. Supply disjoint, correctly aligned buffers with
 valid lengths. All strings are pointer-plus-length. JSON and text outputs
