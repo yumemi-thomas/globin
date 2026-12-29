@@ -1,0 +1,189 @@
+namespace globin
+
+// A candidate is a deletion, one opaque expression, or an insertion of
+// that expression at a missing operand. No line endings or scalar bytes
+// are changed. A successful trial still produces an invalid syntax tree.
+@derive(Copy)
+priv struct RecoveryPatch {
+    at: u32
+    size: u32
+    operand: bool
+}
+
+@cold
+priv fn replaceable(c: u8) -> bool {
+    c > 32 && c < 127 && !name_part(c) && c != 34 && c != 39 && c != 96
+}
+
+@cold @overflow(wrap)
+priv fn patches(t: Tree, s: [u8]) -> Vec<RecoveryPatch> {
+    let d = t.diagnostics[0]
+    let at = d.start.to_u64()
+    let trials: Vec<RecoveryPatch> = []
+    if at > s.len() { return move trials }
+    // An unexpected token just after a block with a second opener may
+    // indicate a swallowed expression. Test only the nearest such block.
+    let id = t.comments.len()
+    while id > 0 {
+        id -= 1
+        let c = t.comments[id]
+        let b = c.end.to_u64()
+        if b > at { continue }
+        if c.kind != C_BLOCK || at-b > 32 { break }
+        let i = c.start.to_u64()+2
+        while i+1 < b {
+            if s[i] == '/' && s[i+1] == '*' {
+                trials.push(RecoveryPatch { at:c.start, size:2, operand:true })
+                trials.push(RecoveryPatch { at:c.start, size:2, operand:false })
+                break
+            }
+            i += 1
+        }
+        break
+    }
+    // A delimiter request can point to a valid prefix of a typed head.
+    // Prefer a nearby invalid byte preceding another punctuator.
+    let select = d.start
+    for j in 0..3 {
+        if j >= t.diagnostics.len() { break }
+        let pos = t.diagnostics[j].start.to_u64()
+        if pos < at || pos-at > 256 { continue }
+        let byte = ch(s,pos)
+        if !replaceable(byte) || !replaceable(ch(s,pos+1)) { continue }
+        if BYTE_KIND[byte.to_u64()] == 1 || byte == '@' {
+            select = pos.to_u32()
+            break
+        }
+    }
+    at = select.to_u64()
+    let first = ch(s,at)
+    let one = replaceable(first)
+    let two = one && replaceable(ch(s,at+1))
+    if two && first == '/' && s[at+1] == '*' {
+        trials.push(RecoveryPatch { at:select, size:2, operand:true })
+    }
+    if one && first != ')' && first != ']' && first != '}' && first != ',' && first != ':' {
+        if two && ch(s,at+1) != ')' && ch(s,at+1) != ']' && ch(s,at+1) != '}' {
+            trials.push(RecoveryPatch { at:select, size:2, operand:false })
+        }
+        trials.push(RecoveryPatch { at:select, size:1, operand:false })
+        trials.push(RecoveryPatch { at:select, size:1, operand:true })
+        if two { trials.push(RecoveryPatch { at:select, size:2, operand:true }) }
+    } else {
+        if at > 0 && replaceable(s[at-1]) {
+            trials.push(RecoveryPatch { at:select-1, size:1, operand:true })
+        }
+        trials.push(RecoveryPatch { at:select, size:0, operand:true })
+        if one { trials.push(RecoveryPatch { at:select, size:1, operand:false }) }
+    }
+    move trials
+}
+
+// Reject every candidate touching a literal, identifier, comment, any
+// other token-sized leaf, or a parser split inside the patch. The only
+// exception is a complete marker leaf with its exact proposed interval.
+@cold @overflow(wrap)
+priv fn rebase_patch(mut t: Tree, plan: RecoveryPatch) -> bool {
+    let a = plan.at
+    let width = if plan.size == 0 { 1u32 } else { plan.size }
+    let b = a+width
+    let marker = NO_OWNER
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.end <= a || n.start >= b { continue }
+        let k = n.kind()
+        if plan.operand && n.start == a && n.end == a+1 && n.first.to_u64() == i &&
+            (k == N_IDENTIFIER || k == N_BINDING || k == N_TYPENAME) && marker == NO_OWNER {
+            marker = i.to_u32()
+            continue
+        }
+        if n.first.to_u64() == i || text_kind(k) || k == N_REGEXP ||
+            n.start > a || (n.end < b && !(plan.operand && n.end == a+1)) { return false }
+    }
+    if plan.operand && marker == NO_OWNER { return false }
+    for i in 0..t.comments.len() {
+        let v = t.comments[i]
+        if v.start < b && v.end > a { return false }
+    }
+    if marker != NO_OWNER { t.nodes[marker.to_u64()].tag = N_ERROR }
+    if plan.operand && plan.size > 1 {
+        for i in marker.to_u64()..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.start > a { break }
+            if n.end == a+1 { t.nodes[i].end = b }
+        }
+    }
+    if plan.size == 0 {
+        for i in 0..t.nodes.len() {
+            if t.nodes[i].start > a { t.nodes[i].start -= 1 }
+            if t.nodes[i].end > a { t.nodes[i].end -= 1 }
+        }
+        for i in 0..t.comments.len() {
+            if t.comments[i].start > a { t.comments[i].start -= 1 }
+            if t.comments[i].end > a { t.comments[i].end -= 1 }
+        }
+    }
+    true
+}
+
+// The trial uses the same bounded heap grammar, a one-diagnostic budget
+// and no semantic pass. It cannot invoke the outer recovery budget again.
+@cold @overflow(wrap)
+priv fn rescue(s: [u8], options: Options, move damaged: Tree) -> Tree {
+    let n = damaged.diagnostics.len()
+    if n < 2 || n > 1024 || (damaged.stopped && n != options.max_errors.to_u64()) || s.len() > 262144 { return move damaged }
+    for i in 0..n {
+        let code = damaged.diagnostics[i].code
+        if code == D_LIMIT || code == D_DEPTH || code == D_UTF8 { return move damaged }
+    }
+    let original = damaged.diagnostics[0]
+    let plans = patches(damaged,s)
+    let view = std.bytes.Bytes.new()
+    let candidate = Tree {}
+    let trial = options
+    trial.attach = false
+    trial.check = false
+    trial.max_errors = 1
+    for i in 0..plans.len() {
+        if i >= 2 { break }
+        let plan = plans[i]
+        let at = plan.at.to_u64()
+        let b = at + plan.size.to_u64()
+        if b > s.len() { continue }
+        view.clear()
+        view.push_bytes(s[0..at])
+        if plan.operand { view.push_byte('x') }
+        let filled: u64 = if plan.operand { 1 } else { 0 }
+        while filled < plan.size.to_u64() { view.push_byte(' '); filled += 1 }
+        view.push_bytes(s[b..s.len()])
+        candidate = heap_parse(view.view_of(),trial,move candidate)
+        if !candidate.ok() || !rebase_patch(mut candidate,plan) { continue }
+        candidate.diagnostics.push(original)
+        candidate.diagnostics.push(Diagnostic {start:plan.at,end:b.to_u32(),
+            code:if plan.operand { D_OPERAND } else { D_SKIPPED }})
+        if options.attach { attach_comments(mut candidate,s) }
+        return move candidate
+    }
+    move damaged
+}
+
+// A closing tag missing at EOF can also strand a JavaScript delimiter.
+// Count these markers on the actual unfinished right edge only. Trial
+// trees and work-limit failures do not contribute.
+@cold @overflow(wrap)
+priv fn stranded(t: Tree, cap: u32, end: u64) -> bool {
+    let count = t.diagnostics.len()
+    if !t.heap || count < 2 || end > 262144 { return false }
+    let i = t.nodes.len()
+    let holes: u64 = 0
+    while i > 0 {
+        i -= 1
+        let n = t.nodes[i]
+        if n.end.to_u64() != end { break }
+        if n.has(F_INVALID) && (n.kind() == N_JSXELEMENT || n.kind() == N_JSXFRAGMENT) {
+            holes += 1
+            if count+holes*2 >= cap.to_u64()/2 { return true }
+        }
+    }
+    false
+}

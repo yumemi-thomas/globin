@@ -1,0 +1,89 @@
+namespace globin
+
+// Copy-out ABI. The C caller owns every buffer. No source pointer, Blood
+// allocation, or process-global parser state escapes an entry point.
+priv const DONE: u32 = 1
+priv const GROW: u32 = 2
+priv const INVALID: u32 = 3
+
+priv fn abi_options(flags: u32) -> Option<Options> {
+    if flags > 127 || (flags & 7) > 4 || (flags & 24) == 24 { return .None }
+    let language: Language = match flags & 7 {
+        0 => .Js
+        1 => .Ts
+        2 => .Jsx
+        3 => .Tsx
+        _ => .Dts
+    }
+    let goal: Goal = match flags & 24 { 0 => .Module, 8 => .Script, _ => .CommonJs }
+    .Some(Options {language,goal,check:(flags & 32) != 0,attach:(flags & 64) != 0})
+}
+
+@export("globin_parse_into")
+pub fn c_parse_into(source: [u8], flags: u32, mut info: [u32], mut nodes: [Node],
+    mut comments: [Comment], mut errors: [Diagnostic]) -> u32 {
+    if info.len() < 6 { return INVALID }
+    if abi_options(flags) is .Some(opts) {
+        let t = parse_bytes(source,opts,Tree {})
+        info[0] = t.nodes.len().to_u32()
+        info[1] = t.comments.len().to_u32()
+        info[2] = t.diagnostics.len().to_u32()
+        info[3] = t.statements
+        info[4] = if t.heap { 1 } else { 0 }
+        info[5] = if t.stopped { 1 } else { 0 }
+        if nodes.len() < t.nodes.len() || comments.len() < t.comments.len() ||
+            errors.len() < t.diagnostics.len() { return GROW }
+        let a = nodes.copy_from(t.nodes.view_of())
+        let b = comments.copy_from(t.comments.view_of())
+        let c = errors.copy_from(t.diagnostics.view_of())
+        if a+b+c != t.nodes.len()+t.comments.len()+t.diagnostics.len() { return INVALID }
+        return DONE
+    }
+    INVALID
+}
+
+priv fn return_bytes(data: [u8], kind: u64, mut info: [u64], mut buffer: [u8]) -> u32 {
+    info[0] = kind
+    info[1] = data.len()
+    if buffer.len() < data.len() { return GROW }
+    if buffer.copy_from(data) != data.len() { return INVALID }
+    DONE
+}
+
+@export("globin_value_into")
+pub fn c_value_into(source: [u8], start: u32, end: u32, tag: u32, mut info: [u64], mut buffer: [u8]) -> u32 {
+    if info.len() < 2 || end < start || end.to_u64() > source.len() { return INVALID }
+    let n = Node {start,end,first:0,tag}
+    let k = n.kind()
+    info[0] = 0
+    info[1] = 0
+    if n.has(F_INVALID) { return DONE }
+    if !n.raw(source).is_valid_utf8() { return INVALID }
+    if text_kind(k) {
+        let b = std.bytes.Bytes.new()
+        if n.decode_into(source,mut b) { return return_bytes(b.view_of(),1,mut info,mut buffer) }
+    } else if k == N_NUMBER {
+        if n.number(source) is .Some(number) { info[0] = 2; info[1] = number.to_bits() }
+    } else if k == N_REGEXP {
+        return return_bytes(n.regexp_pattern(source),3,mut info,mut buffer)
+    } else if k == N_BOOLEAN {
+        info[0] = 4
+        info[1] = if n.op() == T_TRUE { 1 } else { 0 }
+    } else if k == N_NULL { info[0] = 5 }
+    DONE
+}
+
+@export("globin_json_into")
+pub fn c_json_into(source: [u8], flags: u32, mut size: [u64], mut buffer: [u8]) -> u32 {
+    if size.is_empty() { return INVALID }
+    if abi_options(flags) is .Some(opts) {
+        let t = parse_bytes(source,opts,Tree {})
+        let out = std.bytes.Bytes.new()
+        json_into(t,source,"",true,mut out)
+        size[0] = out.len()
+        if buffer.len() < out.len() { return GROW }
+        if buffer.copy_from(out.view_of()) != out.len() { return INVALID }
+        return DONE
+    }
+    INVALID
+}

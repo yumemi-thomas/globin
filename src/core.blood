@@ -1,0 +1,346 @@
+namespace globin
+
+// Lexical and grammar state stay together. A checkpoint contains cursor state and buffer
+// lengths, never a copy of syntax or input. It may only rewind nodes created after the mark.
+priv const STRICT: u32 = 1
+priv const ALLOW_AWAIT: u32 = 2
+priv const ALLOW_YIELD: u32 = 4
+priv const ALLOW_RETURN: u32 = 8
+priv const IN_LOOP: u32 = 16
+priv const IN_SWITCH: u32 = 32
+priv const IN_CLASS: u32 = 64
+priv const AMBIENT: u32 = 128
+priv const ALLOW_NEW_TARGET: u32 = 256
+priv const IN_PARAMS: u32 = 512
+priv const IN_METHOD: u32 = 1024
+priv const NO_IN: u32 = 2048
+priv const IN_DECORATOR: u32 = 4096
+priv const IN_EXTENDS: u32 = 8192
+priv const STATIC_INIT: u32 = 16384
+priv const NO_ARGUMENTS: u32 = 32768
+priv const SUPER_CALL: u32 = 65536
+priv const IN_CONSEQUENT: u32 = 131072
+priv const IN_TS_BODY: u32 = 262144
+priv const TYPE_MEMBERS: u32 = 524288
+// Last context bit preserved in Anchor.state. Inherited across functions.
+priv const TS_CAPTURE: u32 = 1048576
+
+@repr(C)
+priv struct Parser {
+    src: [u8]
+    // A cursor fits in a node offset. Widen only for byte indexing and arithmetic.
+    at: u32 = 0
+    end: u32 = 0
+    prev: u32 = 0
+    k: u32 = 0
+    token_flags: u32 = 0
+    ctx: u32 = 0
+    depth: u32 = 0
+    lf: bool = false
+    ts: bool
+    jsx: bool
+    module: bool
+    // The ordinary scanner pays one load for the stop check.
+    // 0 ordinary, 1 short-token dispatch, 2 stopped (mirrors Tree.stopped).
+    scan_mode: u8 = 0
+    mask: u64 = 0
+    // Outside the accepted range, including position zero after a rewind.
+    mask_at: u64 = 0xffffffff
+    out: Tree
+    options: Options
+    debt: u64 = 0
+    labels: Vec<Node> = []
+    label_heads: Map<str,u32> = Map.new()
+    label_prev: Vec<u32> = []
+    label_base: u64 = 0
+    trial: u32 = 0
+    colon_stop: u64 = 0
+    deferred: u32 = 0
+    cover: Vec<u32> = []
+    restart: bool = false
+    ordinary_first: bool = false
+    discover: bool = false
+    recovered: u64 = 0
+    rejected_at: u32 = 0xffffffff
+    rejected_ctx: u32 = 0
+    rejected_depth: u32 = 0
+    negative: Vec<u8> = []
+    // Monotone within one parse, including speculation. A false positive
+    // only asks the checker to look for a reference in the committed tree.
+    saw_await_ref: bool = false
+    capture: bool = false
+    far: u64 = 0
+    anchors: Vec<Anchor> = []
+}
+
+@derive(Copy)
+priv struct Mark {
+    k: u32
+    flags: u32
+    lf: bool
+    at: u64
+    end: u64
+    prev: u64
+    nodes: u64
+    comments: u64
+    errors: u64
+    ctx: u32
+}
+
+@inline(always)
+priv fn mark(p: Parser) -> Mark {
+    Mark { k: p.k, flags: p.token_flags, lf: p.lf, at: p.at.to_u64(), end: p.end.to_u64(), prev: p.prev.to_u64(),
+        nodes: p.out.nodes.len(), comments: p.out.comments.len(), errors: p.out.diagnostics.len(), ctx: p.ctx }
+}
+
+@inline(always)
+priv fn stop(mut p: Parser) {
+    p.scan_mode = 2
+    p.out.stopped = true
+    p.k = T_EOF
+    p.at = if p.src.len() <= MAX_SOURCE { p.src.len().to_u32() } else { 0 }
+    p.end = p.at
+    p.prev = p.at
+}
+
+@cold
+priv fn problem(mut p: Parser, code: u32, a: u64, b: u64, want: u32) {
+    if p.out.stopped { return }
+    let n = p.out.diagnostics.len()
+    if n > 0 {
+        let old = p.out.diagnostics[n-1]
+        if old.start.to_u64() == a && old.code == code && old.expected == want { return }
+        // One primary error per token. A failed production often requests
+        // several delimiters while unwinding without consuming input. Do
+        // not let those requests hide later faults behind the error cap.
+        // Trials use exact counts for disambiguation. Limits always stop.
+        if p.trial == 0 && a == p.at.to_u64() && code != D_DEPTH && code != D_LIMIT {
+            if old.start.to_u64() == a { return }
+            if old.end >= p.prev && !p.lf && old.start.to_u64() < a &&
+                (code == D_SEMICOLON || code == D_EXPECTED || code == D_UNEXPECTED || code == D_IDENTIFIER || code == D_TYPE) { return }
+        }
+    }
+    p.out.diagnostics.push(Diagnostic { start: a.to_u32(), end: b.to_u32(), code, expected: want })
+    if (p.trial == 0 && n + 1 >= p.options.max_errors.to_u64()) || n >= 1023 ||
+        code == D_LIMIT || code == D_DEPTH { stop(mut p) }
+}
+@cold
+priv fn error_at(mut p: Parser, code: u32) { problem(mut p, code, p.at.to_u64(), p.end.to_u64(), 0) }
+@cold
+priv fn expected(mut p: Parser, k: u32) {
+    problem(mut p,D_EXPECTED,p.at.to_u64(),p.end.to_u64(),k)
+    if p.ordinary_first && p.k == ';' && (k == ')' || k == ']' || k == '}') &&
+        ch(p.src,p.end.to_u64()).to_u32() == k {
+        bump(mut p)
+        if p.k == k { after_close(mut p) }
+    }
+}
+
+@overflow(wrap)
+priv fn rewind(mut p: Parser, m: Mark) {
+    if p.out.stopped { return }
+    if p.capture { rollback_anchors(mut p,m.nodes) }
+    if p.at.to_u64() > m.at { p.debt += p.at.to_u64() - m.at }
+    p.ctx = m.ctx
+    p.k = m.k
+    p.at = m.at.to_u32()
+    p.end = m.end.to_u32()
+    p.prev = m.prev.to_u32()
+    p.lf = m.lf
+    p.token_flags = m.flags
+    while !p.cover.is_empty() && p.cover[p.cover.len()-1].to_u64() >= m.nodes {
+        p.cover.truncate(p.cover.len()-1)
+    }
+    p.out.nodes.truncate(m.nodes)
+    p.out.comments.truncate(m.comments)
+    p.out.diagnostics.truncate(m.errors)
+    if p.recovered > m.errors { p.recovered = 0 }
+    if !p.ordinary_first && p.debt > p.src.len()*2 + 512 {
+        if !p.out.heap { restart(mut p); return }
+        p.discover = true
+    }
+    if p.debt > p.src.len()*12 + 8192 {
+        if p.ordinary_first { error_at(mut p,D_LIMIT) } else { restart(mut p) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn enter(mut p: Parser) -> bool {
+    if p.depth >= p.options.max_depth || p.depth >= DIRECT_DEPTH {
+        if p.depth >= p.options.max_depth { error_at(mut p,D_DEPTH) } else { restart(mut p) }
+        return false
+    }
+    p.depth += 1
+    true
+}
+@inline(always) @overflow(wrap)
+priv fn leave(mut p: Parser) { p.depth -= 1 }
+@inline(always)
+priv fn next_id(p: Parser) -> u64 { p.out.nodes.len() }
+@inline(always)
+priv fn last(p: Parser) -> Node { p.out.nodes[p.out.nodes.len() - 1] }
+@inline(always)
+priv fn set_tag(mut p: Parser, at: u64, tag: u32) {
+    let n = p.out.nodes[at]
+    p.out.nodes[at] = Node { start: n.start, end: n.end, first: n.first, tag }
+}
+@inline(always)
+priv fn put(mut p: Parser, first: u64, a: u64, b: u64, tag: u32) {
+    p.out.nodes.push(Node { start: a.to_u32(), end: b.to_u32(), first: first.to_u32(), tag })
+}
+@inline(always)
+priv fn close(mut p: Parser, first: u64, a: u64, tag: u32) {
+    put(mut p, first, a, if p.prev.to_u64() < a { a } else { p.prev.to_u64() }, tag)
+}
+@inline(always)
+priv fn leaf(mut p: Parser, a: u64, b: u64, tag: u32) {
+    put(mut p, next_id(p), a, b, tag)
+}
+@inline(always)
+priv fn word(k: u32) -> bool { k == T_ID || k >= T_KEYWORD }
+@inline(always)
+priv fn identifier(k: u32) -> bool { k == T_ID || k >= T_SOFT }
+@inline(always)
+priv fn typed(k: u32) -> u32 { k << 8 }
+@inline(always)
+priv fn flag(p: Parser, f: u32) -> bool { (p.ctx & f) != 0 }
+@inline(always)
+priv fn ch(s: [u8], pos: u64) -> u8 {
+    if pos < s.len() { s[pos] } else { 0 }
+}
+@inline(always)
+priv fn name_start(c: u8) -> bool { (BYTE_KIND[c.to_u64()] & B_LETTER) != 0 }
+@inline(always) @overflow(wrap)
+priv fn name_part(c: u8) -> bool { (BYTE_KIND[c.to_u64()] & (B_LETTER | B_DIGIT)) != 0 }
+@inline(always) @overflow(wrap)
+priv fn decimal(c: u8) -> bool { c - '0' < 10 }
+@inline(always) @overflow(wrap)
+priv fn digit(c: u8) -> u32 {
+    if decimal(c) { return (c - '0').to_u32() }
+    let x = (c | 32) - 'a'
+    if x < 6 { x.to_u32() + 10 } else { 99 }
+}
+
+@inline(always)
+priv fn new_parser(src: [u8], opts: Options, move storage: Tree) -> Parser {
+    reserve_parser(src,opts,move storage,src.len())
+}
+
+@inline(always)
+priv fn reserve_parser(src: [u8], opts: Options, move storage: Tree, budget: u64) -> Parser {
+    let lang = opts.language
+    let module = opts.goal == .Module
+    let ctx: u32 = if module { STRICT | ALLOW_AWAIT } else if opts.goal == .CommonJs { ALLOW_RETURN | ALLOW_NEW_TARGET } else { 0 }
+    if lang == .Dts { ctx |= AMBIENT }
+    let p = Parser { src, out: move storage, ctx, ts: lang is .Ts | .Tsx | .Dts,
+        jsx: lang is .Jsx | .Tsx, module, options: opts }
+    p.out.nodes.clear()
+    p.out.comments.clear()
+    p.out.diagnostics.clear()
+    p.out.stopped = false
+    p.out.heap = false
+    p.out.statements = 0
+    if src.len() > MAX_SOURCE {
+        problem(mut p, D_LIMIT, 0, 0, 0)
+    } else {
+        if compact_input(src) { p.scan_mode = 1 }
+        let reserve = budget / 4 + 32
+        if p.out.nodes.cap() < reserve { p.out.nodes.reserve(reserve) }
+    }
+    p
+}
+
+// In a?.b<T>, the chain ends immediately before the type application. A
+// successful speculative parse has already emitted the type argument subtree.
+// Move only that suffix. Optional calls leave the chain open until after ().
+priv fn wrap_chain(mut p: Parser, first: u64, start: u64) {
+    let j = next_id(p)
+    if j == 0 { return }
+    let split = last(p).first.to_u64()
+    if split <= first || p.out.stopped { return }
+    if p.capture { shift_chain_anchors(mut p,split) }
+    let chain = Node {start:start.to_u32(),end:p.out.nodes[split-1].end,first:first.to_u32(),tag:N_CHAIN}
+    p.out.nodes.push(chain)
+    while j > split {
+        let n = p.out.nodes[j-1]
+        p.out.nodes[j] = Node {start:n.start,end:n.end,first:n.first+1,tag:n.tag}
+        j -= 1
+    }
+    p.out.nodes[split] = chain
+    let k = p.cover.len()
+    while k > 0 && p.cover[k-1].to_u64() >= split { k -= 1; p.cover[k] += 1 }
+}
+
+// A colon on the right edge of a TS conditional's consequent might have
+// been consumed as a return annotation. Closed delimiters end the search.
+priv fn rightmost_return(p: Parser, first: u64) -> u64 {
+    let i = p.out.nodes.len()
+    let found: u64 = 0
+    while i > first {
+        i -= 1
+        let n = p.out.nodes[i]
+        if n.first.to_u64() >= i { break }
+        let k = n.kind()
+        if k == N_ARROW {
+            let body = p.out.nodes[i-1]
+            let annotation = body.first.to_u64()
+            if annotation > n.first.to_u64() && p.out.nodes[annotation-1].kind() == N_TYPEANNOTATION {
+                let ann = p.out.nodes[annotation-1]
+                let at = ann.first.to_u64()
+                // A TSX arrow with a distinguishing type-parameter list
+                // cannot become a call by reclaiming its return colon.
+                if !p.jsx || at <= n.first.to_u64() || p.out.nodes[at-1].first == n.first {
+                    found = ann.start.to_u64()
+                }
+            }
+            if body.kind() == N_BLOCK { break }
+        } else if k != N_ASSIGNMENT && k != N_CONDITIONAL && k != N_YIELD { break }
+    }
+    found
+}
+
+// A syntactically complete typed arrow with a binding error cannot be
+// reinterpreted as a call merely to make the diagnostic go away. A conditional
+// separator can still reclaim its colon through the outer checkpoint.
+priv fn typed_head_error(p: Parser, m: Mark) -> bool {
+    if !p.ts || next_id(p) <= m.nodes || last(p).kind() != N_TYPEANNOTATION { return false }
+    for i in m.errors..p.out.diagnostics.len() {
+        let code = p.out.diagnostics[i].code
+        if code != D_STRICT && code != D_CONTEXT { return false }
+    }
+    true
+}
+
+// Committed inner recoveries do not need to be retried for each enclosing
+// parameter list. While in a trial keep an exact diagnostic checkpoint.
+// Outside trials collapse errors for the same token and apply the public cap.
+priv fn seal_diagnostics(mut p: Parser, from: u64) {
+    if p.out.diagnostics.len() == from { return }
+    if p.ordinary_first { p.recovered = p.out.diagnostics.len() }
+    if p.trial != 0 { return }
+    p.recovered = 0
+    let n = if p.options.max_errors > 0 { p.options.max_errors.to_u64() } else { 1 }
+    let j = from
+    for i in from..p.out.diagnostics.len() {
+        let d = p.out.diagnostics[i]
+        if j > 0 && p.out.diagnostics[j-1].start == d.start && d.code != D_DEPTH && d.code != D_LIMIT { continue }
+        if i != j { p.out.diagnostics[j] = d }
+        j += 1
+    }
+    p.out.diagnostics.truncate(j)
+    if j >= n {
+        trim_errors(mut p)
+        stop(mut p)
+    }
+}
+
+// An interrupted trial can exhaust its private scratch space before the
+// public result commits. Preserve a true resource fault when trimming.
+priv fn trim_errors(mut p: Parser) {
+    let n = if p.options.max_errors > 0 { p.options.max_errors.to_u64() } else { 1 }
+    let total = p.out.diagnostics.len()
+    if total <= n { return }
+    let final = p.out.diagnostics[total-1]
+    p.out.diagnostics.truncate(n)
+    if final.code == D_LIMIT || final.code == D_DEPTH { p.out.diagnostics[n-1] = final }
+}

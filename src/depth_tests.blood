@@ -1,0 +1,138 @@
+namespace globin
+
+test "heap retry and user-provided limits" {
+    let text = "(".repeat(8192)
+    text.push("a")
+    text.push(")".repeat(8192))
+    let tree = parse(text,Options {})
+    assert tree.heap && tree.ok()
+    assert tree.nodes.len() == 8195
+    for i in 0..8192 {
+        let n = tree.nodes[i+1]
+        assert n.first == 0 && n.kind() == N_PARENTHESES
+        assert n.start.to_u64() == 8191-i && n.end.to_u64() == 8194+i
+    }
+    let small = parse(text,Options {max_depth:32})
+    assert small.stopped && !small.heap && small.diagnostics[0].code == D_DEPTH
+    let reduced = parse(text,Options {max_depth:200})
+    assert reduced.heap && reduced.stopped && reduced.diagnostics[0].code == D_DEPTH
+    let reuse = parse_text("const a = 1;",Options {},move tree)
+    assert !reuse.heap && reuse.ok() && reuse.statements == 1
+}
+
+test "deep checked binding and comments" {
+    let text = "let "
+    text.push("[".repeat(4000))
+    text.push("/* note */x")
+    text.push("]".repeat(4000))
+    text.push("=source;")
+    let t = parse(text,Options { check:true, attach:true })
+    assert t.ok() && t.heap
+    assert t.comments.len() == 1
+    let owner = t.comments[0].owner
+    assert owner != NO_OWNER && t.nodes[owner.to_u64()].kind() == N_BINDING
+    let ids: Vec<u32> = []
+    let children = t.sibling_index()
+    for i in 0..t.nodes.len() {
+        t.children(i.to_u32(),mut ids)
+        if !ids.is_empty() {
+            assert ids[0] == first_child(t,children.view_of(),i.to_u32())
+            assert ids[ids.len()-1].to_u64() == i-1
+        }
+    }
+}
+
+test "nested failed arrow heads and bounded recovery" {
+    let text = "(x=/*)*/".repeat(2048)
+    text.push("/[(]/.source")
+    text.push(")".repeat(2048))
+    let ok = parse(text,Options {})
+    assert ok.ok() && ok.heap
+    let invalid = "([".repeat(2048)
+    invalid.push("x")
+    invalid.push("])=>x".repeat(2048))
+    invalid.push("; let recovered=0;")
+    let broken = parse(invalid,Options {})
+    assert !broken.stopped && broken.heap && broken.diagnostics.len() == 1
+    assert broken.diagnostics[0].code == D_PARAMETER && broken.statements == 2
+    let labels = "L:".repeat(4096)
+    labels.push(";done()")
+    let dup = parse(labels,Options {})
+    assert dup.heap && !dup.stopped && dup.diagnostics.len() == 1 && dup.statements == 2
+    let many = parse("let = ;let = ;let = ;let = ;",Options {max_errors:2})
+    assert many.stopped && many.diagnostics.len() == 2
+}
+test "all stopped TSX nodes stay readable" {
+    let text = "<T,>(x:T,y:T=(x:T,y:T=test ? (x,y=".repeat(64)
+    text.push("<C t=\")\"/>")
+    text.push(") : z):T=>y):T=>y".repeat(64))
+    for n in 1..21 {
+        let t = parse(text,Options {language:.Tsx, attach:true, max_depth:n.to_u32()})
+        assert t.stopped && !t.ok()
+        assert t.nodes[t.nodes.len()-1].end.to_u64() == text.len()
+        for j in 0..t.nodes.len() {
+            let node = t.nodes[j]
+            assert node.first.to_u64() <= j
+            assert node.end.to_u64() <= text.len()
+            assert node.raw(text).len() == (node.end-node.start).to_u64()
+        }
+    }
+}
+
+test "TSX calls, generic async parameter lists and recovery after a missing arrow" {
+    let mod = Options { language:.Tsx, check:true }
+    for s in ["async<T>(x,y=x)", "async<Box<T,U>>(x,y=x)", "async<X.Y,Z>(x,y=x)",
+        "async<T,U>(x,y=x)=>y", "async<T,>(x:T)=>x", "async\n<T,U>(x)", "(async)<T,U>(x)"] {
+        assert parse(s,mod).ok()
+    }
+    for src in ["async<T,U>(x,y=x)", "async /**/<T,U>(x,y=x)", "async<T,>(x)"] {
+        let tree = parse(src,mod)
+        assert !tree.stopped && tree.diagnostics.len() == 1
+        let error = tree.diagnostics[0]
+        assert error.code == D_EXPECTED && error.expected == T_ARROW
+        assert error.start == error.end && error.start.to_u64() == src.len()
+    }
+    let incomplete = parse("async<T,U>",mod)
+    assert incomplete.diagnostics.len() == 1 && !incomplete.stopped
+    assert incomplete.diagnostics[0].expected == '(' && incomplete.diagnostics[0].start == 10
+    assert parse("async<T,U>(x,y=x)",Options {language:.Ts, check:true}).ok()
+}
+
+test "ambiguous role retry never publishes provisional nodes" {
+    let prefix = "(x,y=c ? (x,y=async /*)*/(x,y="
+    let suffix = ") /*(*/ => y) : z => z)"
+    let src = prefix.repeat(700)
+    src.push("<C k=\")\"> ( </C>")
+    src.push(suffix.repeat(700))
+    let t = parse(src,Options {language:.Tsx,check:true,attach:true})
+    assert t.heap && t.ok()
+    assert t.comments.len() == 1400
+    let groups: u64 = 0
+    let arrows: u64 = 0
+    let conditions: u64 = 0
+    for n in t.nodes {
+        assert n.kind() != N_ERROR && !n.has(F_INVALID)
+        if n.kind() == N_CONDITIONAL { conditions += 1 }
+        if n.kind() == N_ARROW { arrows += 1 }
+        if n.kind() == N_PARENTHESES { groups += 1 }
+        assert n.kind() != N_TYPEANNOTATION
+    }
+    assert groups == 1400 && arrows == 1400 && conditions == 700
+}
+
+test "public diagnostics are bounded even when speculative parsing stops" {
+    let src = "(x,y=c ? (x,y=async(x,y=".repeat(2048)
+    src.push("@;")
+    src.push(") => y) : z)".repeat(2048))
+    let limits: Vec<u32> = [0,1,2,11,64,1024]
+    for cap in limits {
+        let t = parse(src,Options {language:.Tsx,check:true,max_errors:cap})
+        assert !t.ok() && !t.diagnostics.is_empty()
+        assert t.diagnostics.len() <= if cap > 0 { cap.to_u64() } else { 1 }
+        for error in t.diagnostics {
+            assert error.start <= error.end && error.end.to_u64() <= src.len()
+            assert error.code != D_LIMIT && error.code != D_DEPTH
+        }
+    }
+    assert parse("x => x",Options {max_errors:0}).ok()
+}

@@ -1,0 +1,676 @@
+namespace globin
+
+// Pratt levels. Larger levels bind more tightly. The only right-associative dyadic
+// operators are assignment and exponentiation. A comma list becomes one sequence.
+priv const SEQ: u32 = 1
+priv const ASSIGN: u32 = 2
+priv const COND: u32 = 3
+priv const POW: u32 = 14
+priv const PREFIX: u32 = 15
+priv const NEW_LHS: u32 = 16
+priv const LHS: u32 = 18
+
+@inline(always)
+priv fn constructing(level: u32) -> bool { level == NEW_LHS }
+
+@inline(always)
+priv fn strict_reserved(k: u32) -> bool {
+    k == T_YIELD || k == T_LET || k == T_STATIC || k == T_PACKAGE || k == T_INTERFACE ||
+        k == T_IMPLEMENTS || k == T_PUBLIC || k == T_PROTECTED || k == T_PRIVATE
+}
+@inline(always)
+priv fn check_name(mut p: Parser, k: u32, binding: bool, start: u64, end: u64) {
+    if k == T_ID { return }
+    if k == T_AWAIT && !binding && flag(p,TS_CAPTURE) { p.saw_await_ref = true }
+    if !identifier(k) || (k == T_AWAIT && !flag(p,IN_TS_BODY) && (p.module || flag(p,ALLOW_AWAIT | STATIC_INIT)) &&
+        !(binding && flag(p,AMBIENT)) &&
+        !(!binding && flag(p,TS_CAPTURE) && !flag(p,ALLOW_AWAIT | STATIC_INIT))) ||
+        (k == T_ARGUMENTS && flag(p,NO_ARGUMENTS)) || (k == T_YIELD && flag(p,ALLOW_YIELD)) {
+        problem(mut p,D_IDENTIFIER,start,end,0)
+    } else if flag(p,STRICT) && !(binding && flag(p,AMBIENT)) && (strict_reserved(k) ||
+        (binding && !flag(p,AMBIENT) && (k == T_EVAL || k == T_ARGUMENTS))) { problem(mut p,D_STRICT,start,end,0) }
+}
+@inline(always)
+priv fn check_id(mut p: Parser, binding: bool) { check_name(mut p,p.k,binding,p.at.to_u64(),p.end.to_u64()) }
+@inline(always)
+priv fn id(mut p: Parser, kind: u32) {
+    if word(p.k) {
+        if kind == N_BINDING || kind == N_IDENTIFIER || kind == N_LABEL { check_id(mut p,kind == N_BINDING) }
+        token(mut p,kind)
+    } else {
+        error_at(mut p,D_IDENTIFIER)
+        leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_ERROR)
+    }
+}
+@inline(always)
+priv fn delimited_expr(mut p: Parser, min: u32) {
+    let ctx = p.ctx
+    p.ctx &= ~(NO_IN | IN_DECORATOR | IN_CONSEQUENT)
+    expr(mut p,min)
+    p.ctx = ctx
+}
+@inline(always)
+priv fn expression_stop(k: u32) -> bool {
+    k == ')' || k == ']' || k == '}' || k == ';' || k == ':' || k == ',' || k == T_EOF
+}
+
+@overflow(wrap)
+priv fn arguments(mut p: Parser, close_kind: u32, holes: bool) -> u32 {
+    let ctx = p.ctx
+    p.ctx &= ~(NO_IN | IN_DECORATOR | IN_CONSEQUENT)
+    bump(mut p)
+    let flags: u32 = 0
+    while p.k != close_kind && p.k != T_EOF {
+        let pos = p.at.to_u64()
+        if p.k == ',' {
+            if !holes { error_at(mut p,D_UNEXPECTED) }
+            leaf(mut p,p.at.to_u64(),p.end.to_u64(),N_HOLE)
+            bump(mut p)
+        } else {
+            if p.k == T_ELLIPSIS {
+                let first = next_id(p)
+                bump(mut p)
+                expr(mut p,ASSIGN)
+                close(mut p,first,pos,N_SPREAD)
+            } else if !easy_end(mut p,ASSIGN) { expr(mut p,ASSIGN) }
+            if p.ordinary_first && p.k == ';' && ch(p.src,p.end.to_u64()) == ',' {
+                error_at(mut p,D_UNEXPECTED)
+                bump(mut p)
+            }
+            if !eat(mut p,',') { break }
+            if p.k == close_kind { flags = F_TRAILING; break }
+        }
+        progress(mut p,pos)
+    }
+    if p.k == close_kind { after_close(mut p) } else { expected(mut p,close_kind) }
+    p.ctx = ctx
+    flags
+}
+
+@overflow(wrap)
+priv fn quasi(mut p: Parser, tagged: bool, is_type: bool) {
+    let a = p.at.to_u64()
+    let first = next_id(p)
+    let i = p.end.to_u64()
+    let done = false
+    while !done && !p.out.stopped {
+        let from = i
+        let f: u32 = 0
+        while i < p.src.len() {
+            let c = p.src[i]
+            if c == 96 || (c == '$' && ch(p.src,i+1) == '{') { break }
+            i += 1
+            if c == '\\' {
+                let back = i-1
+                f |= F_ESCAPED
+                if escaped(p.src, mut i, true) == INVALID_CP {
+                    f |= F_INVALID
+                    if !tagged { problem(mut p,D_ESCAPE,back,i,0) }
+                }
+            } else if c == '\r' { f |= F_ESCAPED }
+        }
+        leaf(mut p,from,i,N_TEMPLATEPART | f)
+        if i == p.src.len() {
+            problem(mut p,D_TEMPLATE,a,i,0)
+            p.end = i.to_u32()
+            bump(mut p)
+            break
+        }
+        done = p.src[i] == 96
+        p.end = (i + if done { 1 } else { 2 }).to_u32()
+        bump(mut p)
+        if !done {
+            if is_type { parse_type(mut p,false) } else { delimited_expr(mut p,SEQ) }
+            if p.k == ';' { repair_close_brace(mut p) }
+            if p.k != '}' { expected(mut p,'}'); break }
+            i = p.end.to_u64()
+        }
+    }
+    close(mut p,first,a,if is_type { N_TEMPLATETYPE } else { N_TEMPLATE })
+}
+
+@inline(always)
+priv fn simple_target(k: u32) -> bool {
+    k == N_IDENTIFIER || k == N_MEMBER || k == N_INDEX
+}
+@overflow(wrap)
+priv fn target(mut p: Parser, pos: u64, destructure: bool, nested: bool, depth: u32) {
+    if !target_depth(mut p,depth) { return }
+    let n = p.out.nodes[pos]
+    let k = n.kind()
+    if simple_target(k) {
+        if k == N_IDENTIFIER && flag(p,STRICT) {
+            if spelling(n,p.src,"eval") || spelling(n,p.src,"arguments") {
+                problem(mut p,D_STRICT,n.start.to_u64(),n.end.to_u64(),0)
+            }
+        }
+        return
+    }
+    if depth == 0 && (k == N_AS || k == N_SATISFIES || k == N_ASSERTION) && PRECEDENCE[p.k.to_u64()].to_u32() == ASSIGN {
+        problem(mut p,D_TARGET,n.start.to_u64(),n.end.to_u64(),0)
+        return
+    }
+    if (k == N_PARENTHESES || k == N_AS || k == N_SATISFIES || k == N_ASSERTION || k == N_NONNULL) && n.first.to_u64() < pos {
+        if k == N_PARENTHESES { set_tag(mut p,pos,n.tag | F_TARGET) }
+        let end = if k == N_AS || k == N_SATISFIES { p.out.nodes[pos-1].first.to_u64() } else { pos }
+        if end > n.first.to_u64() { target(mut p,end-1,false,nested,depth+1) }
+        else { error_at(mut p,D_TARGET) }
+        return
+    }
+    if !flag(p,STRICT) && k == N_CALL && !nested && p.k != T_COALASSIGN &&
+        p.k != T_ANDASSIGN && p.k != T_ORASSIGN { return }
+    if destructure {
+        if k == N_ASSIGNMENT && nested && n.op() == '=' && n.first.to_u64() < pos {
+            set_tag(mut p,pos,N_DEFAULTPATTERN)
+            let rhs = p.out.nodes[pos-1].first.to_u64()
+            if rhs > n.first.to_u64() { target(mut p,rhs-1,true,true,depth+1) }
+            return
+        }
+        if k == N_ARRAY || k == N_OBJECT {
+            set_tag(mut p,pos,(n.tag & ~255) | if k == N_ARRAY { N_ARRAYPATTERN } else { N_OBJECTPATTERN })
+            let j = pos
+            while j > n.first.to_u64() {
+                j -= 1
+                let child = p.out.nodes[j]
+                let ck = child.kind()
+                if ck == N_SPREAD {
+                    if j+1 != pos || n.has(F_TRAILING) { error_at(mut p,D_PATTERN) }
+                    set_tag(mut p,j,N_REST)
+                    if child.first.to_u64() < j {
+                        if p.out.nodes[j-1].kind() == N_ASSIGNMENT { scoped_error(mut p,D_PATTERN,child) }
+                        else { target(mut p,j-1,k == N_ARRAY,true,depth+1) }
+                    }
+                } else if ck == N_PROPERTY {
+                    set_tag(mut p,j,(child.tag & ~255) | N_BINDINGPROPERTY)
+                    if child.has(F_SHORTHAND) {
+                        if child.first.to_u64() < j { target(mut p,child.first.to_u64(),false,true,depth+1) }
+                    } else if j > child.first.to_u64() { target(mut p,j-1,true,true,depth+1) }
+                } else if ck != N_HOLE { target(mut p,j,true,true,depth+1) }
+                j = child.first.to_u64()
+            }
+            return
+        }
+        if nested && (k == N_ARRAYPATTERN || k == N_OBJECTPATTERN) { return }
+    }
+    problem(mut p,D_TARGET,n.start.to_u64(),n.end.to_u64(),0)
+}
+@inline(always)
+priv fn check_target(mut p: Parser, allow_destructure: bool) {
+    if next_id(p) == 0 { error_at(mut p,D_TARGET); return }
+    let n = last(p)
+    if n.kind() == N_IDENTIFIER && !flag(p,STRICT) { return }
+    if n.kind() == N_MEMBER || n.kind() == N_INDEX { return }
+    target(mut p,next_id(p)-1,allow_destructure,false,0)
+}
+
+priv fn meta_expression(mut p: Parser, is_new: bool, level: u32) {
+    let first = next_id(p)
+    let a = p.at.to_u64()
+    bump(mut p)
+    let dot = eat(mut p,'.')
+    let phase = dot && !is_new && (p.k == T_SOURCE || p.k == T_DEFER)
+    if dot && !phase {
+        if p.k != (if is_new { T_TARGET } else { T_META }) || p.token_flags != 0 {
+            error_at(mut p,D_IDENTIFIER)
+        }
+        if (is_new && !flag(p,ALLOW_NEW_TARGET)) || (!is_new && !p.module && !p.ts) { error_at(mut p,D_CONTEXT) }
+        id(mut p,N_NAME)
+        close(mut p,first,a,N_METAPROPERTY | typed(if is_new { T_NEW } else { T_IMPORT }))
+    } else if is_new {
+        if p.k == '<' && (p.ts || !p.jsx) { error_at(mut p,D_UNEXPECTED) }
+        if p.k == T_SUPER && ahead(mut p,false) == '(' { error_at(mut p,D_CONTEXT) }
+        expr(mut p,NEW_LHS)
+        let f: u32 = 0
+        if p.k == '(' { f = arguments(mut p,')',false) }
+        close(mut p,first,a,N_NEW | f)
+    } else {
+        if constructing(level) { error_at(mut p,D_CONTEXT) }
+        if phase {
+            if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+            token(mut p,N_QUALIFIER | typed(p.k))
+        }
+        if p.k == '(' {
+            bump(mut p)
+            delimited_expr(mut p,ASSIGN)
+            if eat(mut p,',') && p.k != ')' {
+                delimited_expr(mut p,ASSIGN)
+                if p.k == ',' { bump(mut p) }
+            }
+            need(mut p,')')
+        } else { expected(mut p,'(') }
+        close(mut p,first,a,N_IMPORTCALL)
+    }
+}
+
+priv fn check_delete(mut p: Parser, first: u64) {
+    let idx = next_id(p)
+    while idx > first {
+        idx -= 1
+        let n = p.out.nodes[idx]
+        let k = n.kind()
+        if k == N_PARENTHESES || k == N_CHAIN { continue }
+        if k == N_IDENTIFIER && flag(p,STRICT) { problem(mut p,D_STRICT,n.start.to_u64(),n.end.to_u64(),0) }
+        if k == N_MEMBER && idx > first && p.out.nodes[idx-1].kind() == N_PRIVATENAME {
+            problem(mut p,D_TARGET,n.start.to_u64(),n.end.to_u64(),0)
+        }
+        break
+    }
+}
+
+priv fn parentheses(mut p: Parser) {
+    let a = p.at.to_u64()
+    let first = next_id(p)
+    bump(mut p)
+    delimited_expr(mut p,SEQ)
+    need(mut p,')')
+    close(mut p,first,a,N_PARENTHESES)
+}
+
+// The normal parameter grammar has already rejected this arrow head. Keep
+// the expression children for tooling and consume its body to synchronize at
+// the next enclosing delimiter. One inner error accounts for enclosing failures.
+@cold
+priv fn broken_params(mut p: Parser, first: u64) {
+    if next_id(p) <= first { return }
+    let head = last(p)
+    let count = p.out.diagnostics.len()
+    if count == 0 || p.out.diagnostics[count-1].start < head.start {
+        scoped_error(mut p,D_PARAMETER,head)
+    }
+    set_tag(mut p,next_id(p)-1,N_PARAMETERS | F_INVALID)
+}
+
+@overflow(wrap)
+priv fn primary(mut p: Parser, level: u32) {
+    let k = p.k
+    let a = p.at.to_u64()
+    let first = next_id(p)
+    if p.token_flags != 0 && k >= T_KEYWORD && k < T_SOFT { error_at(mut p,D_IDENTIFIER) }
+    match k {
+        T_ID => token(mut p,N_IDENTIFIER)
+        T_THIS => token(mut p,N_THIS)
+        T_SUPER => {
+            token(mut p,N_SUPER)
+            if !flag(p,IN_METHOD) || (p.k == '(' && !flag(p,SUPER_CALL)) ||
+                (p.k != '(' && p.k != '[' && p.k != '.') ||
+                (p.k == '.' && ahead(mut p,false) == T_HASHNAME) { error_at(mut p,D_CONTEXT) }
+        }
+        T_NULL => token(mut p,N_NULL)
+        T_TRUE | T_FALSE => token(mut p,N_BOOLEAN | typed(k))
+        T_NUM => token(mut p,N_NUMBER)
+        T_BIG => token(mut p,N_BIGINT)
+        T_STR => token(mut p,N_STRING)
+        T_HASHNAME => {
+            token(mut p,N_PRIVATENAME)
+            if p.k != T_IN || p.token_flags != 0 || level > 10 || flag(p,NO_IN) { error_at(mut p,D_CONTEXT) }
+        }
+        '/' | T_DIVASSIGN => regexp(mut p)
+        96 => quasi(mut p,false,false)
+        '[' => {
+            let flags = arguments(mut p,']',true)
+            close(mut p,first,a,N_ARRAY | flags)
+        }
+        '{' => object(mut p,false,false)
+        '(' => {
+            if level <= ASSIGN && try_arrow(mut p,false,false) { return }
+            parentheses(mut p)
+            if p.k == T_ARROW && !p.lf && level <= ASSIGN {
+                broken_params(mut p,first)
+                arrow_body(mut p,first,a,0)
+            }
+        }
+        T_FUNCTION => function(mut p,first,a,0,false,true)
+        T_CLASS | '@' => class_expr(mut p,first,a,0,false,true)
+        T_NEW | T_IMPORT => meta_expression(mut p,k == T_NEW,level)
+        T_ASYNC => {
+            let t = ahead(mut p,true)
+            if t == T_FUNCTION {
+                bump(mut p)
+                function(mut p,first,a,F_ASYNC,false,true)
+            } else if level <= ASSIGN && (t == '(' || (p.ts && t == '<') || identifier(t)) && try_arrow(mut p,true,t == '<') {
+                return
+            } else { token(mut p,N_IDENTIFIER) }
+        }
+        T_YIELD => {
+            if !flag(p,ALLOW_YIELD) { id(mut p,N_IDENTIFIER); return }
+            if level > ASSIGN || flag(p,IN_PARAMS) || p.token_flags != 0 { error_at(mut p,D_CONTEXT) }
+            bump(mut p)
+            let f: u32 = 0
+            if !p.lf && !expression_stop(p.k) {
+                if eat(mut p,'*') { f = F_GENERATOR }
+                expr(mut p,ASSIGN)
+            }
+            close(mut p,first,a,N_YIELD | f)
+        }
+        T_AWAIT | T_DELETE | T_VOID | T_TYPEOF | '!' | '+' | '-' | '~' | T_INC | T_DEC => {
+            if k == T_AWAIT && (!flag(p,ALLOW_AWAIT) || flag(p,IN_TS_BODY)) {
+                if !flag(p,TS_CAPTURE) || !namespace_await(mut p) {
+                    id(mut p,N_IDENTIFIER)
+                    return
+                }
+                if !flag(p,ALLOW_AWAIT) { error_at(mut p,D_CONTEXT) }
+            }
+            if k == T_AWAIT && (flag(p,IN_PARAMS) || p.token_flags != 0) { error_at(mut p,D_CONTEXT) }
+            if level >= NEW_LHS { error_at(mut p,D_CONTEXT) }
+            let update = k == T_INC || k == T_DEC
+            bump(mut p)
+            // Prefix ++/-- takes an update expression. TS angle assertions
+            // require grouping here, but remain legal in a for-of head.
+            if update && p.k == '<' && p.ts && !p.jsx { error_at(mut p,D_TARGET) }
+            expr(mut p,PREFIX)
+            if update { check_target(mut p,false) }
+            if k == T_DELETE { check_delete(mut p,first) }
+            let tag = if update { N_UPDATE } else if k == T_AWAIT { N_AWAIT } else { N_UNARY }
+            close(mut p,first,a,tag | typed(k) | F_PREFIX)
+        }
+        '<' | T_LS => {
+            if k == T_LS { error_at(mut p,D_UNEXPECTED) }
+            if p.ts && level <= ASSIGN && try_arrow(mut p,false,true) { return }
+            if p.out.stopped { return }
+            if p.jsx {
+                jsx(mut p)
+            } else if p.ts {
+                open_angle(mut p)
+                parse_type(mut p,false)
+                close_angle(mut p)
+                expr(mut p,PREFIX)
+                close(mut p,first,a,N_ASSERTION)
+            } else { bad(mut p,D_UNEXPECTED) }
+        }
+        _ => {
+            if identifier(k) { id(mut p,N_IDENTIFIER) }
+            else if expression_stop(k) || statement_boundary(k) {
+                error_at(mut p,D_UNEXPECTED)
+                leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_ERROR)
+            } else { bad(mut p,D_UNEXPECTED) }
+        }
+    }
+}
+
+@inline(always)
+priv fn is_binary_mix(lhs: Node, op: u32) -> bool {
+    lhs.kind() == N_LOGICAL && (lhs.op() == T_COAL) != (op == T_COAL)
+}
+@inline(always)
+priv fn logical(k: u32) -> bool { k == T_AND || k == T_OR || k == T_COAL }
+
+priv fn sequence(mut p: Parser, first: u64, a: u64) {
+    while eat(mut p,',') { expr(mut p,ASSIGN) }
+    close(mut p,first,a,N_SEQUENCE)
+}
+
+@overflow(wrap)
+priv fn consequent(mut p: Parser) -> bool {
+    let saved = mark(p)
+    let pending = p.deferred
+    let before = p.colon_stop
+    let outer = (saved.ctx & IN_CONSEQUENT) == 0
+    while true {
+        p.ctx = (p.ctx & ~(NO_IN | IN_DECORATOR)) | IN_CONSEQUENT
+        expr(mut p,ASSIGN)
+        p.ctx = saved.ctx
+        if p.out.stopped { break }
+        let at = if p.k == ':' { 0 } else { rightmost_return(p,saved.nodes) }
+        if at != 0 && at != p.colon_stop {
+            reject_return(mut p,at)
+            if saved.at < p.negative.len() { p.negative[saved.at] &= ~PREFER_PARAMS }
+            if p.discover || (p.ordinary_first && (p.recovered > saved.errors || (saved.errors > 0 && p.debt > p.src.len()*4+2048))) {
+                p.colon_stop = before
+                return true
+            }
+            if !outer && defer_return(p,saved.nodes,at) {
+                p.deferred += 1
+                p.colon_stop = before
+                return true
+            }
+            p.colon_stop = at
+        } else if p.deferred == pending { break }
+        else if !outer {
+            p.colon_stop = before
+            return true
+        }
+        p.deferred = pending
+        rewind(mut p,saved)
+        if p.out.stopped { break }
+    }
+    p.colon_stop = before
+    false
+}
+
+@overflow(wrap)
+priv fn expr(mut p: Parser, level: u32) {
+    if !enter(mut p) { leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_ERROR); return }
+    let first = next_id(p)
+    let a = p.at.to_u64()
+    if p.k == T_ID {
+        leaf(mut p,a,p.end.to_u64(),N_IDENTIFIER | p.token_flags)
+        // Common calls can consume their arguments before entering
+        // the generic suffix loop. A constructor owns its argument list.
+        first_property(mut p,first,a)
+        if p.k == '(' && !constructing(level) {
+            let args = arguments(mut p,')',false)
+            close(mut p,first,a,N_CALL | args)
+        }
+        // All suffix and infix transitions are in the table. Arrows need
+        // the binding conversion below even at a low continuation level.
+        if p.k != T_ARROW && CONTINUE_AT[(p.k & 255).to_u64()].to_u32() < level { leave(mut p); return }
+    } else { primary(mut p,level) }
+    if next_id(p) == first { leaf(mut p,a,a,N_ERROR) }
+    let initial = last(p).kind()
+    if initial == N_ARROW || initial == N_YIELD {
+        if level == SEQ && p.k == ',' { sequence(mut p,first,a) }
+        leave(mut p)
+        return
+    }
+    if level <= ASSIGN && p.k == T_ARROW && !p.lf && initial == N_IDENTIFIER {
+        if flag(p,STRICT) && (spelling(last(p),p.src,"eval") || spelling(last(p),p.src,"arguments")) {
+            problem(mut p,D_STRICT,a,p.prev.to_u64(),0)
+        }
+        set_tag(mut p,first,N_BINDING | (last(p).tag & F_ESCAPED))
+        close(mut p,first,a,N_PARAMETER)
+        close(mut p,first,a,N_PARAMETERS)
+        arrow_body(mut p,first,a,0)
+        if level == SEQ && p.k == ',' { sequence(mut p,first,a) }
+        leave(mut p)
+        return
+    }
+    let chain = false
+    while true {
+        // Every token ID fits in one byte. One test handles delimiters,
+        // lower-precedence operators and the end of an optional chain.
+        let continuation = CONTINUE_AT[(p.k & 255).to_u64()].to_u32()
+        if continuation < level {
+            if chain { close(mut p,first,a,N_CHAIN) }
+            leave(mut p)
+            return
+        }
+        if continuation < NEW_LHS { break }
+        // In TSX, JSX is a unary expression, not a member base.
+        // Prefix operators around it cannot reattach suffixes either.
+        // Stopping here preserves ASI before (, [ and a template.
+        if p.jsx && p.ts && (initial == N_JSXELEMENT || initial == N_JSXFRAGMENT ||
+            initial == N_UNARY || initial == N_AWAIT) {
+            if p.k == '<' && (initial == N_JSXELEMENT || initial == N_JSXFRAGMENT) { error_at(mut p,D_JSX) }
+            break
+        }
+        let optional = continuation == OPTIONAL_BRANCH
+        if optional {
+            if constructing(level) { error_at(mut p,D_CONTEXT) }
+            bump(mut p)
+            // The optional operator already includes its dot. Recover
+            // through an extra dot, but diagnose the missing name.
+            if p.k == '.' { error_at(mut p,D_IDENTIFIER) }
+            chain = true
+        }
+        let k = p.k
+        let f: u32 = if optional { F_OPTIONAL } else { 0 }
+        if k == '.' || (optional && k != '[' && k != '(' && k != '<' && k != T_LS) {
+            if last(p).kind() == N_INSTANTIATION {
+                let type_end: Node = last(p)
+                problem(mut p,D_TYPE,type_end.start.to_u64(),type_end.end.to_u64(),0)
+            }
+            if k != '.' || !quick_member(mut p) {
+                if k == '.' { bump(mut p) }
+                if p.k == T_HASHNAME { token(mut p,N_PRIVATENAME) }
+                else { id(mut p,N_NAME) }
+            }
+            close(mut p,first,a,N_MEMBER | f)
+        } else if k == '(' && !constructing(level) {
+            let args = arguments(mut p,')',false)
+            close(mut p,first,a,N_CALL | f | args)
+        } else if k == '[' && !flag(p,IN_DECORATOR) {
+            bump(mut p)
+            delimited_expr(mut p,SEQ)
+            need(mut p,']')
+            close(mut p,first,a,N_INDEX | F_COMPUTED | f)
+        } else if k == 96 {
+            if chain {
+                // An immediately preceding TS non-null assertion permits
+                // a tag. The tag itself lies outside the optional chain.
+                if last(p).kind() != N_NONNULL { error_at(mut p,D_CONTEXT) }
+                close(mut p,first,a,N_CHAIN)
+                chain = false
+            }
+            quasi(mut p,true,false)
+            close(mut p,first,a,N_TAGGEDTEMPLATE)
+        } else if k == '!' && p.ts && !p.lf {
+            bump(mut p)
+            close(mut p,first,a,N_NONNULL)
+        } else if (k == '<' || k == T_LS) && p.ts && try_type_args(mut p,level) {
+            if p.k == '(' && !constructing(level) {
+                let args = arguments(mut p,')',false)
+                close(mut p,first,a,N_CALL | f | args)
+            } else if p.k == 96 {
+                if chain {
+                    let split = last(p).first.to_u64()
+                    if optional || split <= first || p.out.nodes[split-1].kind() != N_NONNULL { error_at(mut p,D_CONTEXT) }
+                    wrap_chain(mut p,first,a)
+                    chain = false
+                }
+                quasi(mut p,true,false)
+                close(mut p,first,a,N_TAGGEDTEMPLATE)
+            } else if (constructing(level) && p.k != '[' && p.k != '.' && p.k != T_OPT) ||
+                (level == LHS && (p.k == '{' || p.k == T_IMPLEMENTS)) {
+                // Unconsumed final type arguments belong to new or the class.
+                // Before a continuing subscript they instantiate its object.
+                // An optional operator followed by type arguments still
+                // requires a call, even at the end of a heritage clause.
+                if optional {
+                    let extra: Node = last(p)
+                    scoped_error(mut p,D_TYPE,extra)
+                }
+                if chain { wrap_chain(mut p,first,a); chain = false }
+                break
+            } else {
+                if optional { expected(mut p,'(') }
+                if chain { wrap_chain(mut p,first,a); chain = false }
+                close(mut p,first,a,N_INSTANTIATION | f)
+            }
+        } else {
+            if optional { expected(mut p,'(') }
+            break
+        }
+    }
+    if chain { close(mut p,first,a,N_CHAIN) }
+    if level >= NEW_LHS { leave(mut p); return }
+    if (p.k == T_INC || p.k == T_DEC) && !p.lf {
+        let op = p.k
+        check_target(mut p,false)
+        bump(mut p)
+        close(mut p,first,a,N_UPDATE | typed(op))
+    }
+    while true {
+        let k = p.k
+        let prec = PRECEDENCE[k.to_u64()].to_u32()
+        if prec < level { break }
+        if k == T_IN && flag(p,NO_IN) { break }
+        if k >= T_KEYWORD && p.token_flags != 0 {
+            // Escaped in and instanceof never continue a binary expression.
+            // After a line break they can instead begin the next field.
+            if p.lf { break }
+            error_at(mut p,D_IDENTIFIER)
+        }
+        if k == T_AS || k == T_SATISFIES {
+            if !p.ts || p.lf { break }
+            bump(mut p)
+            parse_type(mut p,false)
+            close(mut p,first,a,if k == T_AS { N_AS } else { N_SATISFIES })
+            // TS 7 stops a binary continuation if erasing the assertion
+            // would regroup its left operand. Leave the token to this
+            // frame's caller, including ASI and regexp at statement start.
+            if PRECEDENCE[p.k.to_u64()].to_u32() > prec && changes_grouping(p) { break }
+        } else if prec == ASSIGN {
+            check_target(mut p,k == '=')
+            bump(mut p)
+            expr(mut p,ASSIGN)
+            close(mut p,first,a,N_ASSIGNMENT | typed(k))
+            if level == SEQ && p.k == ',' { sequence(mut p,first,a) }
+            break
+        } else if prec == COND {
+            bump(mut p)
+            let retry = false
+            if p.ts { retry = consequent(mut p) } else { delimited_expr(mut p,ASSIGN) }
+            if retry {
+                close(mut p,first,a,N_ERROR)
+                break
+            }
+            need(mut p,':')
+            expr(mut p,ASSIGN)
+            close(mut p,first,a,N_CONDITIONAL)
+            if level == SEQ && p.k == ',' { sequence(mut p,first,a) }
+            break
+        } else if prec == SEQ {
+            sequence(mut p,first,a)
+        } else {
+            if prec == POW && invalid_power_left(p) {
+                error_at(mut p,D_OPERATOR)
+            }
+            let logic = logical(k)
+            if logic && is_binary_mix(last(p),k) { error_at(mut p,D_OPERATOR) }
+            bump(mut p)
+            expr(mut p, if prec == POW { POW } else { prec+1 })
+            if logic && is_binary_mix(last(p),k) { error_at(mut p,D_OPERATOR) }
+            let tag = if logic { N_LOGICAL } else { N_BINARY }
+            close(mut p,first,a,tag | typed(k))
+        }
+    }
+    leave(mut p)
+}
+
+// Walk just the left spine of consecutive as/satisfies expressions.
+// Skip every type in one hop, even for deeply nested assertions.
+@inline(always)
+priv fn before_assertions(p: Parser) -> Node {
+    let i = next_id(p)-1
+    while true {
+        let n = p.out.nodes[i]
+        let k = n.kind()
+        if (k != N_AS && k != N_SATISFIES) || i == 0 { return n }
+        let end = p.out.nodes[i-1].first.to_u64()
+        if end <= n.first.to_u64() || end > i { return n }
+        i = end-1
+    }
+    last(p)
+}
+@inline(never)
+priv fn changes_grouping(p: Parser) -> bool {
+    let left = before_assertions(p)
+    if left.kind() != N_BINARY { return false }
+    let before = PRECEDENCE[left.op().to_u64()].to_u32()
+    let after = PRECEDENCE[p.k.to_u64()].to_u32()
+    after > before || (after == POW && before == POW)
+}
+@inline(never)
+priv fn invalid_power_left(p: Parser) -> bool {
+    let k = before_assertions(p).kind()
+    k == N_UNARY || k == N_AWAIT || k == N_ASSERTION
+}
+
+
+// Within a namespace or enum, a bare await may name a value.
+// Preserve an unambiguous await expression for the no-suspend check.
+priv fn namespace_await(mut p: Parser) -> bool {
+    let k = ahead(mut p,true)
+    if k == T_POW { error_at(mut p,D_OPERATOR) }
+    word(k) || k == T_NUM || k == T_BIG || k == T_STR
+}

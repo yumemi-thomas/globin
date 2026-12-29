@@ -1,0 +1,123 @@
+namespace globin
+
+test "early errors track scope boundaries and erased namespaces" {
+    let ts = Options {language:.Ts,check:true}
+    let good: Vec<str> = [
+        "class C{[k:string];}",
+        "interface A{} interface A{readonly value:number} const A=10;",
+        "function f(v:number):void; function f(v:string):void; function f(v:any){}",
+        "declare class Callable{} declare function Callable(): Callable;",
+        "declare const lib: lib.Options; declare namespace lib { interface Options { x: number } }",
+        "class C{ constructor(private readonly x:T){} #f(x:T):void; #f(x: any){} }",
+        "class C {get x() {return 1} set x(v:T){}}",
+        "enum E{X} namespace E{ export const msg='hi' }",
+        "abstract class C{public readonly abstract field: number; abstract f(x: string):void;}",
+        "declare function f(...items: any[],): void;",
+        "let t: [string, number?, ...Date[]];", "export import A = require('a');",
+        "{ let x; { function f(){var x} } } {var x}",
+        "{var y} {let y} {var y}", "{let a; {function f<T>(){ let T=1; }} }"]
+    for x in good {
+        let result = parse(x,ts)
+        if !result.ok() { dbg(x.clone()) }
+        assert result.ok()
+    }
+    let bad: Vec<str> = [
+        "class C {get x(this:T) {return 1} set x(this:T,v:T){}}",
+        "function f<T,T>(){}", "function f<T>(){interface T {}}",
+        "function f() {} function f() {}", "interface T{} type T={};",
+        "function f(public x:T) {}", "declare class C{f(){}}", "class C{ x!:number=0; }",
+        "enum E{[foo]=1}", "class C { static public x=1; }",
+        "class C { @d static {} }", "class C {constructor(){} constructor(){} }",
+        "class C {#x;f(){ return this.#y; }}", "function f(...xs?: number[]) {}",
+        "type T=[string?, boolean];", "type T=U | (v:U)=>R;",
+        "type T=import(N).X;", "let n!:number=1;", "export using r=open();",
+        "{ { var k } let k; }", "{ let k; { var k; } }", "let z; {var z;}",
+        "type T=number; interface T{};", "const enum E{a}; namespace E{export const b=1}"]
+    for x in bad {
+        let result = parse(x,ts)
+        if result.ok() { dbg(x.clone()) }
+        assert !result.ok() && !result.stopped
+    }
+}
+
+test "sparse checks preserve lexical error order across 21-slot groups" {
+    let opts = Options { language:.Ts, check:true }
+    for i in 0..47 {
+        let s = ""
+        for _ in 0..i { s.push(";") }
+        s.push("/x(/; /y)/; /z[/;")
+        let t = parse(s,opts)
+        assert !t.ok()
+        let u = ""
+        for _ in 0..i { u.push(";") }
+        u.push("/x(/; /y)/; /a{3,1}/;")
+        let b = parse(u,opts)
+        assert b.diagnostics.len() == 3
+        assert b.diagnostics[0].code == D_REGEX && b.diagnostics[2].code == D_REGEX
+        assert b.diagnostics[0].start < b.diagnostics[1].start && b.diagnostics[1].start < b.diagnostics[2].start
+    }
+}
+test "targeted parent checks can fall back to full descent" {
+    let good = parse("class X { constructor(@dec public readonly x:T){} }", Options {language:.Ts, check:true})
+    assert good.ok()
+    let s = "class Foo { m(@dec public x: T){} } "
+    for _ in 0..300 { s.push("let y = () => {") }
+    s.push("let tail=1;")
+    for _ in 0..300 { s.push("};") }
+    let bad = parse(s,Options {language:.Ts,check:true})
+    assert bad.heap && !bad.stopped && bad.diagnostics.len() == 1 && bad.diagnostics[0].code == D_MODIFIER
+}
+
+test "type import options, source phase and explicit this parameters" {
+    let opts = Options {language:.Ts,check:true}
+    let good: Vec<str> = [
+        "type X = typeof import('module', {with: {type:'json',},});",
+        "type T = import('m', {assert: {'resolution-mode':'import'}}).Name;",
+        "import('m', {extra:1}); import source from from 'm';",
+        "import source Mod from 'm' with { type:'module' };",
+        "declare module '*.ext' with {type:'css'} {export interface T{}}",
+        "function f(this:Context,x:T){} class C{constructor(@d public x:T){}}",
+        "(x as T) = y; (<T>x) = y; x! = y;",
+        "class C { #x=1; m(){ return this.#x?.value } }"]
+    for s in good {
+        let t = parse(s,opts)
+        if !t.ok() { dbg(s.clone()) }
+        assert t.ok()
+    }
+    let bad: Vec<str> = [
+        "function f(@dec this: T){}", "function f(this?:T){}", "function f(this:T=z){}",
+        "type T=typeof import('m',);", "type T=import('m',{});", "type T=import('m',{x:{}});",
+        "type T=import('m',{with:1});","type T=import('m',{with:{[x]:'v'}});",
+        "type T=import('m',{with:{...attrs}});","type T=import('m',{w\\u0069th:{}});",
+        "import source X = require('m');", "import source X, {x} from 'm';",
+        "x as T = y;", "1! = x;", "f()! = y;", "x satisfies T = y;"]
+    for s in bad { assert !parse(s,opts).ok() }
+    let private = "class C {#x; m(){ return this?.v.#x; }}"
+    assert parse(private,Options {check:true}).ok()
+    let t = parse(private,opts)
+    assert !t.ok() && t.diagnostics[0].code == D_PRIVATE_CHAIN
+}
+
+test "type reference directives stay comments and cannot affect source resolution" {
+    let checked = Options {language:.Ts,check:true,attach:true}
+    let examples: Vec<str> = [
+        "/// <reference types='pkg' resolution-mode='require' />",
+        "/// <reference path='never-open-me' />\nexport {};",
+        "#!js\n/// <REFERENCE TYPES='foo' resolution-mode='import' />",
+        "/// <reference no-default-lib='true' />\n",
+        "//// <reference/>", "let x=0;\n/// <reference/>", "// <reference/>",
+        "/* /// <reference/> */", "/// only a comment"
+    ]
+    for s in examples { assert parse(s,checked).ok() }
+    let input = "/*π*/\n/// <reference types='q' resolution-mode='bad' />\n/// <reference path=bad />\nexport {};"
+    let t = parse(input,checked)
+    assert !t.stopped && t.comments.len() == 3 && t.diagnostics.len() == 2
+    let source: [u8] = input
+    let first = t.diagnostics[0]
+    assert first.code == D_RESOLUTION_MODE && source[first.start.to_u64()..first.end.to_u64()].eq("bad")
+    assert t.diagnostics[1].code == D_REFERENCE && t.diagnostics[1].start == t.comments[2].start
+    assert t.diagnostics[1].end == t.comments[2].end
+    assert parse(input,Options {language:.Ts}).ok()
+    assert parse(input,Options {language:.Js,check:true}).ok()
+    assert parse(input,Options {language:.Dts,check:true,max_errors:1}).stopped
+}

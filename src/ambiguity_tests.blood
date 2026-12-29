@@ -1,0 +1,241 @@
+namespace globin
+
+test "typed arrow or conditional separator" {
+    let options = Options {language:.Ts}
+    let t = parse("a ? (b) : c => (d) : e => f;",options)
+    assert t.ok() && t.nodes[t.nodes.len()-3].kind() == N_CONDITIONAL
+    let n: u32 = 0
+    for node in t.nodes {
+        if node.kind() == N_TYPEANNOTATION {
+            assert node.start == 8 && node.end == 11
+            n += 1
+        }
+    }
+    assert n == 1
+    let simple = "a ? (b) : c => ".repeat(8192)
+    simple.push("d;")
+    let deep = parse(simple,options)
+    if !deep.ok() { dbg(deep.diagnostics[0].code) }
+    assert deep.ok() && deep.heap
+    let count: u32 = 0
+    for node in deep.nodes {
+        if node.kind() == N_CONDITIONAL {
+            assert node.start == (8191-count)*15 && node.end.to_u64() == simple.len()-1
+            count += 1
+        }
+        assert node.kind() != N_TYPEANNOTATION
+    }
+    assert count == 8192
+}
+
+test "TypeScript type applications, queries, modules and arrow boundaries" {
+    let opt = Options {language:.Ts}
+    let source = "a?.b<C>; a?.b<C>(); makeBox<number>[x]; fn(x < y, x >= y);"
+    let t = parse(source,opt)
+    assert t.ok()
+    assert t.nodes[3].kind() == N_CHAIN && t.nodes[3].end == 4
+    assert t.nodes[7].kind() == N_INSTANTIATION && t.nodes[7].end == 7
+    let count: u32 = 0
+    for n in t.nodes { if n.kind() == N_BINARY { count += 1 } }
+    assert count == 4
+    let good: Vec<str> = ["import type from from 'lib'", "import type from = require('lib')",
+        "declare module '*.svg' with {type:'image'} {export var static: any}",
+        "declare instanceof x; declare as unknown; module in obj",
+        "class C extends F()<T> implements I<T> {}", "let o={get f(this:T){return 1},set f(this:T,y){}};",
+        "async (x)\n: number => 0", "let a:typeof this.v; type A=intrinsic; let b:intrinsic;",
+        "x = async () => {}\n/=/g.test(y);", "for(using of of);", "for(using of: T = open();;);"]
+    for s in good { assert parse(s,opt).ok() }
+}
+
+test "JSX name components, comments and namespace separators" {
+    let opt = Options { language:.Tsx, attach:true }
+    let source = "<A .B /*a*/ . C svg : path='ok'>Hi</A.B.C>"
+    let t = parse(source,opt)
+    assert t.ok() && t.comments.len() == 1
+    assert t.nodes[0].raw(source).eq("A") && t.nodes[1].raw(source).eq("B")
+    assert t.nodes[2].kind() == N_JSXMEMBEREXPRESSION && t.nodes[2].raw(source).eq("A .B")
+    assert t.nodes[4].kind() == N_JSXMEMBEREXPRESSION && t.nodes[4].raw(source).eq("A .B /*a*/ . C")
+    assert t.nodes[7].kind() == N_JSXNAMESPACEDNAME && t.nodes[7].raw(source).eq("svg : path")
+    assert parse("<svg:abc></svg : abc>",opt).ok()
+    assert !parse("<A.B></A . C>",opt).ok()
+    assert !parse("<A.B></A:B>",opt).ok()
+    assert !parse("<svg:abc.def/>",opt).ok()
+}
+
+test "namespace prologues and TypeScript JSX entities" {
+    let s = "namespace M { 'use strict'; export const x = 1 }"
+    let t = parse(s,Options {language:.Ts})
+    assert t.ok() && t.nodes[2].kind() == N_DIRECTIVE
+    let text = "<a title='&#X41; &#x41;'>&#X41; &#x41; &#65; &amp;</a>"
+    let x = parse(text,Options {language:.Tsx})
+    assert x.ok()
+    let tmp = std.bytes.Bytes.new()
+    let count: u32 = 0
+    for n in x.nodes {
+        if n.kind() == N_JSXSTRING || n.kind() == N_JSXTEXT {
+            assert n.decode_into(text,mut tmp)
+            assert tmp.view_of().eq(if n.kind() == N_JSXTEXT { "&#X41; A A &" } else { "&#X41; A" })
+            count += 1
+        }
+    }
+    assert count == 2
+}
+
+test "invalid escaped NUL following keyword prefixes remains in the damaged identifier" {
+    assert cooked_word("ne\\u0077") == T_NEW
+    assert cooked_word("new\\u0000") == T_ID
+    assert cooked_word("as\\u{0}") == T_ID
+    let t = parse("new\\u0000;", Options {language:.Ts})
+    assert !t.ok() && !t.stopped && t.diagnostics.len() == 1
+    assert t.diagnostics[0].code == D_IDENTIFIER
+    assert t.nodes[0].kind() == N_IDENTIFIER && t.nodes[0].end == 9
+}
+
+test "a TSX generic arrow cannot donate its return colon" {
+    let opts = Options {language:.Tsx, check:true}
+    let input = "a ? async <T,>(b) : c => d;"
+    let bad = parse(input,opts)
+    assert !bad.ok()
+    let err = bad.diagnostics[0]
+    assert err.code == D_EXPECTED && err.expected == ':'
+    assert err.start.to_u64() == input.len()-1
+    assert parse("a ? async <T,>(b) : c => d : other;",opts).ok()
+    assert parse("a ? async <T>(b) : c => d;",opts).ok()
+}
+
+test "parameter modifiers and contextual names follow production boundaries" {
+    let ts = Options {language:.Ts,check:true}
+    assert parse("interface Both<in out T> {} class C<out const T> {}",ts).ok()
+    assert parse("type A<out> = {}; type B<abstract = {}> = {}; function f<const out>(){}",ts).ok()
+    assert parse("type A<out\nextends {}> = {};",ts).ok()
+    assert !parse("type A<out extends {}> = {};",ts).ok()
+    assert !parse("type A<abstract extends {}> = {};",ts).ok()
+    assert !parse("type A<out in T> = {};",ts).ok()
+    assert !parse("class C<out out T> {}",ts).ok()
+    assert !parse("function id<in T>(x:T){return x}",ts).ok()
+    assert !parse("class C<out\nT>{}",ts).ok()
+    assert !parse("class C<const /*\n*/ T>{}",ts).ok()
+    let tsx = Options {language:.Tsx,check:true}
+    assert parse("let id = <const T,>(x:T) => x;",tsx).ok()
+    assert !parse("let id = <const const T,>(x:T) => x;",tsx).ok()
+    assert !parse("let id = <out extends {}>(x:T) => x;",tsx).ok()
+    assert parse("let v = <const const=\"x\" />;",tsx).ok()
+}
+
+test "optional access consumes one dot and can open a generic call" {
+    for language in [Language.Js,.Ts,.Jsx,.Tsx] {
+        let opts = Options {language,check:true,attach:true}
+        for src in ["a?..m;", "a?. /* after */ .m;", "a?.\n.m()", "class Q { #x; m(){return this?..#x;} }"] {
+            let t = parse(src,opts)
+            assert !t.ok() && !t.stopped
+            assert t.diagnostics[0].code == D_IDENTIFIER
+            assert t.diagnostics[0].end == t.diagnostics[0].start+1
+            assert src.byte(t.diagnostics[0].start.to_u64()) == '.'
+        }
+        for src in ["a?.m", "a?.[x]", "a?.(x)", "a?. /* c */ m()", "a?.4:0"] { assert parse(src,opts).ok() }
+        let code = "call?.<<P>(p:P)=>P>(x)"
+        let t = parse(code,opts)
+        if language == .Js || language == .Jsx { assert !t.ok() }
+        else {
+            assert t.ok()
+            let calls: u32 = 0
+            let args: u32 = 0
+            for n in t.nodes {
+                if n.kind() == N_TYPEARGUMENTS {
+                    args += 1
+                    assert n.raw(code).eq("<<P>(p:P)=>P>")
+                }
+                if n.kind() == N_CALL {
+                    calls += 1
+                    assert n.has(F_OPTIONAL) && n.raw(code).eq(code)
+                }
+            }
+            assert args == 1 && calls == 1
+        }
+    }
+}
+
+test "TS tags after non-null assertions and class type arguments close optional chains" {
+    for lang in [Language.Ts,.Tsx] {
+        let opts = Options {language:lang,check:true}
+        for text in ["a?.b!`hi`", "a?.b!!<T>`hi`", "a?.b!.m!<T>`hi`.x",
+                     "class D extends a?.b<T> {}", "class D extends a?.b< <T>(x:T)=>T> {}"] {
+            let t = parse(text,opts)
+            assert t.ok()
+            let found = false
+            for n in t.nodes {
+                if n.kind() == N_CHAIN {
+                    found = true
+                    assert n.end == 4 || n.end == 5 || n.end == 6 || n.end == 8 || n.end == 20
+                }
+            }
+            assert found
+        }
+        let heritage = "class D extends a<<T>(x:T)=>T> {}"
+        assert parse(heritage,Options {language:lang}).ok()
+        assert !parse(heritage,opts).ok()
+        for text in ["a?.b`hi`", "a?.b<T>`hi`", "a?.b!.m`hi`",
+            "class D extends a?.<T> {}"] { assert !parse(text,opts).ok() }
+    }
+}
+
+test "line breaks between declaration and class tokens are significant" {
+    let opts = Options {language:.Ts,check:true,attach:true}
+    for src in ["@d declare\nclass C {}","declare abstract var x:T;","export declare async class C {}",
+                "class C extends <T> A {}", "class C { constructor(public// line\nx=0){} }",
+                "class C { static\nset [p:string]:number; }", "class C { x\n!:T; }",
+                "class C { static x!:T; }","class C { accessor x?:T; }",
+                "class C { async [p:string]:number; }","declare class C extends f(function(){}) {}"] {
+        let result = parse(src,opts)
+        assert !result.ok() && !result.stopped
+    }
+    for src in ["declare\nclass C {}", "@d declare abstract class C {}","class C extends (<T> A) {}",
+                "class C { constructor(public/* ok */x=0){} }", "class C { x!:T; }", "class C { async\n[p:string]:T; }",
+                "class C { static readonly [p:string]:T; }", "class C { accessor x!:T; }",
+                "class C { [p:string]; }", "declare class C extends f(x=>x) {}"] {
+        let t = parse(src,opts)
+        if !t.ok() { dbg(src.clone()) }
+        assert t.ok()
+    }
+}
+
+test "list positions distinguish a reserved type start from a property name" {
+    let opts = Options {language:.Ts,check:true}
+    for src in ["type X=T[in]","type X=T[( /*a*/ return )]","type X=[((class))]","type X=Array<(if)>",
+        "type X=[T | U?]","type X=[()=>number?]","type X=[keyof X?]"] {
+        let t = parse(src,opts)
+        assert !t.ok() && !t.stopped
+    }
+    for src in ["type X=T[U.in]", "type X=T[(U.return)]","type X=[(T | U)?]", "type X=[(()=>T)?]",
+        "type X=[(keyof T)?]", "type X=[T[K]?]", "type X=T[(x:T)=>T]"] {
+        assert parse(src,opts).ok()
+    }
+    let q = parse("type X=import('m').this",opts)
+    assert q.ok()
+    for node in q.nodes { assert node.kind() != N_THIS }
+}
+
+test "TSX groups a bare element differently from a primary expression in JSX" {
+    let tsx = Options {language:.Tsx,check:true}
+    for text in ["const v=<x/>(n);", "const q=<x/>.m", "f(<></>?.m)",
+        "const x=<X/> < 2", "const y=<X/>!()", "class D extends <X/> {}"] {
+        let t = parse(text,tsx)
+        assert !t.ok() && !t.stopped
+    }
+    for text in ["const v=<x/>\n(n)", "const q=await <x/>\n[0];",
+        "const t=void <></>\n`t`", "const t=x+<Y/>\n[0];"] {
+        let t = parse(text,tsx)
+        assert t.ok()
+        let count: u32 = 0
+        for n in t.nodes {
+            if n.kind() == N_EXPRESSIONSTATEMENT { count += 1 }
+            assert n.kind() != N_CALL && n.kind() != N_INDEX && n.kind() != N_TAGGEDTEMPLATE
+        }
+        assert count == 1
+    }
+    for text in ["(<x/>)(n)", "(<X/>).x", "const u=<x/> << 2","const v=<x/> <= 2",
+        "class D extends (<X/>) {}", "let f=<T,>(v:T)=><X value={v}/>"] { assert parse(text,tsx).ok() }
+    for text in ["<x/>.x", "const n=<x/>(n)", "<></>?.x","<x/>[0]"] {
+        assert parse(text,Options {language:.Jsx,check:true}).ok()
+    }
+}

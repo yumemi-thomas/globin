@@ -1,0 +1,80 @@
+namespace globin
+
+// Checked TypeScript mode reads only leading line comments. Compiler
+// directives never change parse mode or trigger path/module resolution.
+priv fn directive_space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    i
+}
+priv fn directive_name(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s[i] | 32
+        if (c < 'a' || c > 'z') && s[i] != '-' { break }
+        i += 1
+    }
+    i
+}
+priv fn directive_is(raw: [u8], name: [u8]) -> bool {
+    if raw.len() != name.len() { return false }
+    for i in 0..raw.len() {
+        if (raw[i] | 32) != name[i] { return false }
+    }
+    true
+}
+priv fn reference(mut p: Parser, start: u64, end: u64) {
+    let s = p.src[0..end]
+    let i = directive_space(s,start+3)
+    if ch(s,i) != '<' { return }
+    let tag = i+1
+    i = directive_name(s,tag)
+    if !directive_is(s[tag..i],"reference") { return }
+    let no_lib = false
+    let types = false
+    let file = false
+    let mode: u64 = 0
+    let mode_end: u64 = 0
+    while i < end {
+        i = directive_space(s,i)
+        let a = i
+        let b = directive_name(s,a)
+        if b == a { break }
+        i = directive_space(s,b)
+        if ch(s,i) != '=' { break }
+        i = directive_space(s,i+1)
+        let quote = ch(s,i)
+        if quote != 39 && quote != 34 { break }
+        i += 1
+        let from = i
+        while i < end && s[i] != quote { i += 1 }
+        if i == end { break }
+        let key = s[a..b]
+        let value = s[from..i]
+        if directive_is(key,"types") { types = true }
+        else if directive_is(key,"path") || directive_is(key,"lib") { file = true }
+        else if directive_is(key,"no-default-lib") { no_lib = value.eq("true") }
+        else if directive_is(key,"resolution-mode") {
+            mode = if value.eq("require") || value.eq("import") { 0 } else { from }
+            mode_end = i
+        }
+        i += 1
+    }
+    if no_lib { return }
+    if types {
+        if mode != 0 { problem(mut p,D_RESOLUTION_MODE,mode,mode_end,0) }
+    } else if !file { problem(mut p,D_REFERENCE,start,end,0) }
+}
+priv fn check_directives(mut p: Parser) {
+    if p.out.comments.is_empty() { return }
+    let first = first_item(p.out,p.out.root())
+    let limit = if first == NO_OWNER { p.src.len() } else { p.out.nodes[first.to_u64()].start.to_u64() }
+    for i in 0..p.out.comments.len() {
+        let c = p.out.comments[i]
+        let a = c.start.to_u64()
+        if a >= limit || p.out.stopped { break }
+        if c.kind == C_LINE && c.end.to_u64() >= a+4 && p.src[a+2] == '/' {
+            reference(mut p,a,c.end.to_u64())
+        }
+    }
+}

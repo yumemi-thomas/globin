@@ -1,0 +1,451 @@
+namespace globin
+
+// Syntax-only TypeScript early errors. This pass does not resolve external
+// modules or require a type checker. Its input is a syntactically intact tree.
+priv fn ts_modifier(bit: u32) -> u32 {
+    match bit {
+        T_PRIVATE | T_PUBLIC | T_PROTECTED => 1
+        T_STATIC => 2
+        T_ABSTRACT => 4
+        T_OVERRIDE => 8
+        T_READONLY => 16
+        T_ACCESSOR => 32
+        T_DECLARE => 64
+        _ => 0
+    }
+}
+
+priv fn ts_member(mut p: Parser, id: u32, n: Node, owner: Node, ambient: bool) {
+    let kind = n.kind()
+    let mask: u32 = 0
+    let invalid = false
+    let annotations: u32 = 0
+    let has_params = false
+    let decorated = false
+    let private_key = false
+    let private_access = false
+    let static_ctor = false
+    let j = id
+    while j > n.first {
+        j -= 1
+        let x = p.out.nodes[j.to_u64()]
+        if x.kind() == N_QUALIFIER {
+            let m = ts_modifier(x.op())
+            // Visiting right to left, mask describes the qualifiers
+            // that must legally follow the one currently being checked.
+            if x.op() == T_PRIVATE { private_access = true }
+            if (m & mask) != 0 || ((m == 2 || m == 4) && (mask & 1) != 0) ||
+                (m == 8 && (mask & 7) != 0) || (m == 16 && (mask & 11) != 0) ||
+                (m == 32 && (mask & 15) != 0) || (m == 4 && (mask & 64) != 0) {
+                scoped_error(mut p,D_MODIFIER,x)
+            }
+            if kind == N_PARAMETER {
+                if owner.kind() != N_METHOD || !owner.has(F_CTOR) || (m & 25) == 0 { invalid = true }
+            } else if kind == N_INDEXSIGNATURE && (m & 18) == 0 { invalid = true }
+            mask |= m
+        } else if x.kind() == N_PRIVATENAME { private_key = true }
+        else if x.kind() == N_DECORATOR {
+            if (kind == N_METHOD && n.has(F_CTOR)) || kind == N_INDEXSIGNATURE { invalid = true }
+            decorated = true
+        }
+        else if kind == N_METHOD && n.has(F_STATIC) && n.op() == 0 && (x.kind() == N_NAME ||
+            (x.kind() == N_STRING && !has_params && !n.has(F_OPTIONAL))) && spelling(x,p.src,"constructor") { static_ctor = true }
+        else if x.kind() == N_TYPEANNOTATION { annotations += 1 }
+        else if x.kind() == N_TYPEPARAMETERS { has_params = true }
+        else if x.kind() == N_PARAMETERS && x.has(F_DECORATED) { decorated = true }
+        j = x.first
+    }
+    let last_kind = p.out.nodes[id.to_u64()-1].kind()
+    if (mask & 64) != 0 && (mask & (32 | 8)) != 0 { invalid = true }
+    if private_key && (mask & (1 | 4 | 64)) != 0 { invalid = true }
+    if n.has(F_ABSTRACT) && (private_access || n.has(F_STATIC | F_ASYNC)) { invalid = true }
+    if (mask & 32) != 0 && (kind != N_ACCESSOR || (mask & 16) != 0) { invalid = true }
+    if kind == N_PARAMETER {
+        if mask != 0 {
+            let binding = parameter_binding(p.out,id)
+            if binding != NO_OWNER {
+                let name = p.out.nodes[binding.to_u64()]
+                if name.kind() != N_BINDING || spelling(name,p.src,"constructor") { invalid = true }
+            }
+        }
+        if n.has(F_OPTIONAL) && n.has(F_GENERATOR) { invalid = true }
+    } else if kind == N_METHOD {
+        if n.has(F_READONLY | F_DECLARE) || (decorated && last_kind != N_BLOCK) { invalid = true }
+        if static_ctor || (n.has(F_CTOR) && (has_params || n.has(F_OPTIONAL) || annotations != 0 || (mask & ~1) != 0)) { invalid = true }
+        if last_kind != N_BLOCK {
+            if n.has(F_GENERATOR) || (ambient && n.has(F_ASYNC)) { invalid = true }
+            if !ambient && !n.has(F_ABSTRACT) && (n.op() == T_GET || n.op() == T_SET) { invalid = true }
+            signature_parameters(mut p,id)
+        }
+        if n.op() == T_GET || n.op() == T_SET { check_accessor(mut p,id,n,has_params) }
+        if last_kind == N_BLOCK && (ambient || n.has(F_ABSTRACT)) { invalid = true }
+        if n.op() == T_SET && annotations != 0 { invalid = true }
+    } else if kind == N_INDEXSIGNATURE {
+        // A missing result annotation is implicit any (TS7062 with
+        // noImplicitAny). Only the key annotation is grammatical.
+        if annotations == 0 || n.has(F_ASYNC) { invalid = true }
+    } else {
+        if (ambient || n.has(F_DECLARE)) && n.has(F_INITIALIZER) {
+            check_ambient_constant(mut p,id,n.has(F_READONLY) && annotations == 0)
+        }
+        if n.has(F_ABSTRACT) && n.has(F_INITIALIZER) { invalid = true }
+        if kind == N_ACCESSOR && n.has(F_OPTIONAL) { invalid = true }
+        if n.has(F_DEFINITE) && (n.has(F_OPTIONAL | F_DECLARE | F_STATIC | F_ABSTRACT) || ambient || last_kind != N_TYPEANNOTATION) { invalid = true }
+    }
+    if invalid { scoped_error(mut p,D_MODIFIER,n) }
+}
+
+priv fn ts_group(mut p: Parser, id: u32, n: Node, parent: Node, ambient: bool) {
+    let k = n.kind()
+    let seen = false
+    let suffix_array_or_optional = false
+    let j = id
+    while j > n.first {
+        j -= 1
+        let x = p.out.nodes[j.to_u64()]
+        if k == N_CLASSBODY && x.has(F_ABSTRACT) && !parent.has(F_ABSTRACT) { scoped_error(mut p,D_MODIFIER,x) }
+        if k == N_CLASSBODY && x.kind() == N_METHOD && x.has(F_CTOR) && j > x.first &&
+            p.out.nodes[j.to_u64()-1].kind() == N_BLOCK {
+            if seen { scoped_error(mut p,D_DUPLICATE,x) }
+            seen = true
+        } else if k == N_TUPLE {
+            let tail = p.out.nodes[j.to_u64()-1]
+            if x.has(F_OPTIONAL) {
+                let misplaced = tail.end < x.end && tail.first == x.first+1 &&
+                    p.out.nodes[x.first.to_u64()].kind() == N_NAME
+                if seen || misplaced || x.has(F_GENERATOR) { scoped_error(mut p,D_TYPE,x) }
+                suffix_array_or_optional = true
+            } else if x.has(F_GENERATOR) {
+                // An array spread is open-ended. A variadic type parameter
+                // could denote a fixed tuple and may occur more than once.
+                if array_spread(p.out,j-1) {
+                    if suffix_array_or_optional { scoped_error(mut p,D_TYPE,x) }
+                    suffix_array_or_optional = true
+                }
+            } else { seen = true }
+        } else if k == N_PARAMETERS {
+            if n.has(F_TRAILING) && x.has(F_GENERATOR) && !ambient && !parent.has(F_DECLARE) {
+                scoped_error(mut p,D_PARAMETER,x)
+            }
+            if x.has(F_OPTIONAL) && seen { scoped_error(mut p,D_PARAMETER,x) }
+            if !x.has(F_OPTIONAL | F_GENERATOR | F_INITIALIZER) { seen = true }
+        } else if k == N_TYPEPARAMETERS {
+            if x.has(F_INITIALIZER) && seen { scoped_error(mut p,D_TYPE,x) }
+            if !x.has(F_INITIALIZER) { seen = true }
+        } else if (k == N_INTERSECTION || k == N_UNION) && (x.kind() == N_FUNCTIONTYPE || x.kind() == N_CONSTRUCTORTYPE) {
+            scoped_error(mut p,D_TYPE,x)
+        } else if (k == N_IMPORT || k == N_EXPORTLIST) && n.has(F_TYPEONLY) {
+            if x.has(F_TYPEONLY) { scoped_error(mut p,D_MODULE,x) }
+            if x.kind() == N_IMPORTDEFAULT && seen { scoped_error(mut p,D_MODULE,x) }
+            if x.kind() == N_IMPORTSPECIFIER || x.kind() == N_IMPORTNAMESPACE { seen = true }
+        }
+        j = x.first
+    }
+}
+
+// Only inspect direct children of ambient statement lists. The syntax
+// tree already distinguishes erased declarations from runtime statements.
+priv fn ambient_items(mut p: Parser, id: u32) {
+    let first = p.out.nodes[id.to_u64()].first
+    let j = id
+    while j > first && !p.out.stopped {
+        j -= 1
+        let x = p.out.nodes[j.to_u64()]
+        if id == p.out.root() {
+            let k = x.kind()
+            if !x.has(F_DECLARE) && (k == N_CLASSDECLARATION || k == N_FUNCTIONDECLARATION ||
+                k == N_NAMESPACE || k == N_ENUM || k == N_VARIABLE) { scoped_error(mut p,D_DECLARATION,x) }
+        } else {
+            let decl = if x.kind() == N_EXPORT && j > x.first { p.out.nodes[j.to_u64()-1] } else { x }
+            if decl.has(F_DECLARE) { scoped_error(mut p,D_MODIFIER,decl) }
+        }
+        if x.kind() >= N_DIRECTIVE && x.kind() < N_VARIABLE { scoped_error(mut p,D_DECLARATION,x) }
+        j = x.first
+    }
+}
+
+priv fn ts_node(mut p: Parser, id: u32, n: Node, parent: Node, outer: Node, ambient: bool, mut ctx: TypeContext) {
+    let k = n.kind()
+    let pk = parent.kind()
+    let ok = outer.kind()
+    // Descending postorder makes the outermost open interval sufficient.
+    // A type-only reference inside it is outside the module's top level.
+    if id < ctx.nested_start && (k == N_OBJECTTYPE || k == N_CLASSBODY || k == N_NAMESPACE ||
+        k == N_METHOD || k == N_FUNCTION || k == N_FUNCTIONDECLARATION || k == N_ARROW ||
+        (k == N_VARIABLE && n.has(F_DECLARE))) { ctx.nested_start = n.first }
+    let body = p.out.nodes[id.to_u64()-1]
+    if n.has(F_DECLARE) && (k == N_FUNCTIONDECLARATION || k == N_CLASSDECLARATION || k == N_VARIABLE ||
+        k == N_INTERFACE || k == N_TYPEALIAS || k == N_ENUM) &&
+        pk != N_PROGRAM && pk != N_MODULEBLOCK && pk != N_EXPORT { scoped_error(mut p,D_DECLARATION,n) }
+    match k {
+        N_PARAMETER | N_METHOD | N_FIELD | N_ACCESSOR | N_INDEXSIGNATURE => ts_member(mut p,id,n,outer,ambient)
+        N_TUPLE | N_PARAMETERS | N_TYPEPARAMETERS | N_CLASSBODY | N_UNION | N_INTERSECTION | N_IMPORT | N_EXPORTLIST => ts_group(mut p,id,n,parent,ambient)
+        N_TYPEARGUMENTS => {
+            // A bare type list after a class base starts with one '<'
+            // in tsc. Babel can also split a shift here. Keep that tree
+            // in syntax mode and report the tsc distinction on checking.
+            // They are always the final child of the heritage node.
+            if n.has(F_TRAILING) || (p.out.nodes[id.to_u64()+1].kind() == N_HERITAGE &&
+                ch(p.src,n.start.to_u64()+1) == '<') {
+                scoped_error(mut p,D_TYPE,n)
+            }
+        }
+        N_OPERATORTYPE => {
+            if n.op() == T_READONLY && body.kind() != N_ARRAYTYPE && body.kind() != N_TUPLE {
+                scoped_error(mut p,D_TYPE,n)
+            }
+            if n.op() == T_UNIQUE && (body.kind() != N_KEYWORDTYPE || body.op() != T_SYMBOL) {
+                scoped_error(mut p,D_TYPE,body)
+            }
+        }
+        N_DECORATOR => {
+            if !decorator_shape(p.out,id-1,true) { scoped_error(mut p,D_DECLARATION,n) }
+        }
+        N_THISPARAMETER => {
+            if (ok == N_METHOD && outer.has(F_CTOR)) || ok == N_CONSTRUCTORTYPE || ok == N_CONSTRUCTSIGNATURE ||
+                ((ok == N_METHOD || ok == N_METHODSIGNATURE) && (outer.op() == T_GET || outer.op() == T_SET)) {
+                scoped_error(mut p,D_PARAMETER,n)
+            }
+        }
+        N_TYPEALIAS | N_INTERFACE | N_MAPPEDTYPE => primitive_binding(mut p,id)
+        N_CONDITIONALTYPE => enter_constraint(p.out,id,mut ctx)
+        N_INFERTYPE => {
+            // Visit parents before descendants. Report each outer invalid
+            // chain once and preserve errors on independent siblings.
+            if !within_constraint(id,mut ctx) && id < ctx.bad_infer_start {
+                ctx.bad_infer_start = n.first
+                scoped_error(mut p,D_TYPE,n)
+            }
+            primitive_binding(mut p,id)
+        }
+        N_ENUM => { primitive_binding(mut p,id); no_suspend(mut p,id) }
+        N_ENUMMEMBER => {
+            let key = p.out.nodes[first_item(p.out,id).to_u64()]
+            if key.kind() == N_NUMBER || key.kind() == N_BIGINT || (key.kind() == N_COMPUTEDKEY &&
+                p.out.nodes[first_item(p.out,id).to_u64()-1].kind() != N_STRING) { scoped_error(mut p,D_TYPE,key) }
+        }
+        N_IMPORTTYPE => {
+            let key = p.out.nodes[first_item(p.out,id).to_u64()]
+            if key.kind() != N_STRING { scoped_error(mut p,D_TYPE,key) }
+            type_import_attributes(mut p,id)
+        }
+        N_IMPORTEQUALS => {
+            if n.has(F_TYPEONLY) && body.kind() != N_EXTERNALMODULE { scoped_error(mut p,D_MODULE,n) }
+        }
+        N_NAMESPACE => namespace_rules(mut p,id,n,parent,outer,ambient,mut ctx)
+        N_NAMESPACEEXPORT => {
+            if pk != N_PROGRAM || p.options.language != .Dts || !external_file(p,mut ctx) { scoped_error(mut p,D_MODULE,n) }
+        }
+        N_EXPORTEQUALS | N_EXPORTDEFAULT => {
+            if ambient && !qualified_export(p.out,id-1) { scoped_error(mut p,D_MODULE,body) }
+        }
+        N_ATTRIBUTE => {
+            if spelling(p.out.nodes[n.first.to_u64()],p.src,"resolution-mode") &&
+                (ok == N_NAMESPACE || !outer.has(F_TYPEONLY) || !resolution_value(body,p.src)) {
+                scoped_error(mut p,D_MODULE,n)
+            }
+        }
+        N_STATICBLOCK => {
+            if ambient && body.first+1 < id { scoped_error(mut p,D_DECLARATION,n) }
+        }
+        N_VARIABLE => {
+            if n.op() == T_USING && (ambient || n.has(F_DECLARE)) { scoped_error(mut p,D_DECLARATION,n) }
+        }
+        N_VARIABLEITEM => {
+            if n.has(F_DEFINITE) && (ambient || parent.has(F_DECLARE) || body.kind() != N_TYPEANNOTATION) {
+                scoped_error(mut p,D_MODIFIER,n)
+            }
+            if (ambient || parent.has(F_DECLARE)) && n.has(F_INITIALIZER) {
+                let annotated = body.first > n.first && p.out.nodes[body.first.to_u64()-1].kind() == N_TYPEANNOTATION
+                check_ambient_constant(mut p,id,parent.op() == T_CONST && !annotated)
+            }
+        }
+        N_FUNCTION | N_ARROW => {
+            if ambient && (n.has(F_ASYNC) || body.kind() == N_BLOCK) { scoped_error(mut p,D_DECLARATION,n) }
+        }
+        N_FUNCTIONDECLARATION | N_METHODSIGNATURE | N_CALLSIGNATURE | N_CONSTRUCTSIGNATURE |
+        N_CONSTRUCTORTYPE | N_FUNCTIONTYPE => ts_signature(mut p,id,n,ambient)
+        N_CHAIN => check_private_chain(mut p,id)
+        N_TYPEPARAMETER => {
+            primitive_binding(mut p,id)
+            type_modifiers(mut p,id,n,ok)
+        }
+        N_TYPEREFERENCE | N_QUERYTYPE | N_IMPLEMENTSITEM => {
+            let head = p.out.nodes[n.first.to_u64()]
+            if head.kind() == N_THIS && k == N_TYPEREFERENCE { scoped_error(mut p,D_TYPE,n) }
+            if head.kind() == N_TYPENAME {
+                let word = type_word(p,head)
+                if !ambient && p.module && (strict_reserved(word) || (word == T_AWAIT && id < ctx.nested_start)) {
+                    scoped_error(mut p,D_STRICT,head)
+                }
+                if k == N_IMPLEMENTSITEM {
+                    if !identifier(word) { scoped_error(mut p,D_TYPE,head) }
+                    else if (word == T_ANY || word == T_UNKNOWN || word == T_NEVER || word == T_STRING ||
+                        word == T_NUMBER || word == T_BOOLEAN) && (id == n.first+1 ||
+                        p.out.nodes[id.to_u64()-1].kind() == N_TYPEARGUMENTS &&
+                        p.out.nodes[id.to_u64()-1].first == n.first+1) { scoped_error(mut p,D_TYPE,head) }
+                }
+            } else if k == N_IMPLEMENTSITEM { scoped_error(mut p,D_TYPE,head) }
+        }
+        N_PREDICATETYPE => {
+            if pk == N_CONSTRUCTORTYPE || (pk == N_TYPEANNOTATION && (ok == N_CONSTRUCTSIGNATURE ||
+                (ok == N_METHOD && outer.has(F_CTOR)) ||
+                ((ok == N_METHOD || ok == N_METHODSIGNATURE) && (outer.op() == T_GET || outer.op() == T_SET)))) {
+                scoped_error(mut p,D_TYPE,n)
+            }
+        }
+        N_CLASSDECLARATION | N_CLASS => {
+            primitive_binding(mut p,id)
+            if (pk == N_EXPORT || pk == N_EXPORTDEFAULT) && parent.first < n.first &&
+                item_kind(p.out,id,N_DECORATOR) != NO_OWNER { scoped_error(mut p,D_DECLARATION,n) }
+        }
+        _ => {}
+    }
+}
+
+// Queries arrive in descending postorder. Move a second cursor only
+// when a production needs an ancestor, jumping over disjoint subtrees.
+// Keep the ancestor chain for the next query. Each record is inspected
+// at most once by the cursor even if many siblings ask for a parent.
+priv struct Ancestors {
+    before: u32
+    ids: Vec<u32> = []
+}
+
+@inline(always)
+priv fn locate_parents(t: Tree, id: u32, mut trail: Ancestors, mut parent: u32, mut grand: u32) {
+    while !trail.ids.is_empty() && t.nodes[trail.ids[trail.ids.len()-1].to_u64()].first > id {
+        trail.ids.truncate(trail.ids.len()-1)
+    }
+    let cursor = trail.before
+    while cursor > id+1 {
+        cursor -= 1
+        let first = t.nodes[cursor.to_u64()].first
+        if first > id { cursor = first }
+        else { trail.ids.push(cursor) }
+    }
+    trail.before = cursor
+    let size = trail.ids.len()
+    if size != 0 { parent = trail.ids[size-1] }
+    if size > 1 { grand = trail.ids[size-2] }
+}
+
+priv fn ts_sparse(mut p: Parser, schedule: [u64]) {
+    let ctx = TypeContext {}
+    let top = p.out.root()
+    if p.options.language == .Dts { ambient_items(mut p,top) }
+    let ambient_end: u32 = if p.options.language == .Dts { 0 } else { NO_OWNER }
+    let trail = Ancestors {before:top}
+    let group = schedule.len()
+    while group > 0 && !p.out.stopped {
+        group -= 1
+        let bits = (schedule[group] >> 21) & 0x1fffff
+        while bits != 0 && !p.out.stopped {
+            let i = top-1-bits.trailing_zeros().to_u32()
+            bits &= bits-1
+            let n = p.out.nodes[i.to_u64()]
+            if n.first == i { continue }
+            let k = n.kind()
+            let parent = p.out.root()
+            let grand = parent
+            let ambient = i >= ambient_end
+            let needs_grand = k == N_NAMESPACE || k == N_ATTRIBUTE || k == N_PREDICATETYPE || k == N_THISPARAMETER ||
+                (k == N_PARAMETER && ch(p.src,n.start.to_u64()) == '@') ||
+                ((k == N_PARAMETER || k == N_TYPEPARAMETER) && p.out.nodes[n.first.to_u64()].kind() == N_QUALIFIER)
+            if needs_grand || n.has(F_DECLARE) || k == N_NAMESPACEEXPORT || k == N_CLASSDECLARATION || k == N_CLASSBODY ||
+                (k == N_PARAMETERS && n.has(F_TRAILING)) ||
+                (k == N_VARIABLEITEM && n.has(F_DEFINITE | F_INITIALIZER)) {
+                if !needs_grand && p.out.nodes[i.to_u64()+1].first <= i { parent = i+1 }
+                else { locate_parents(p.out,i,mut trail,mut parent,mut grand) }
+            }
+            ts_node(mut p,i,n,p.out.nodes[parent.to_u64()],p.out.nodes[grand.to_u64()],ambient,mut ctx)
+            if n.has(F_DECLARE) && i < ambient_end && (k == N_NAMESPACE || k == N_CLASSDECLARATION ||
+                k == N_FUNCTIONDECLARATION) { ambient_end = n.first }
+        }
+        top = group.to_u32()*21
+    }
+}
+
+// Type-only import options are syntactically narrower than the ordinary
+// object accepted by a dynamic import expression. Preserve all child nodes.
+priv fn validate_import_options(mut p: Parser) {
+    if p.out.stopped || next_id(p) < 2 { return }
+    let id = p.out.root()
+    let outer = last(p)
+    if outer.kind() != N_OBJECT || outer.first >= id { scoped_error(mut p,D_TYPE,outer); return }
+    let field = p.out.nodes[id.to_u64()-1]
+    if field.kind() != N_PROPERTY || field.has(F_SHORTHAND | F_COMPUTED) ||
+        field.first != outer.first || field.first+2 >= id { scoped_error(mut p,D_TYPE,field); return }
+    let keyword = p.out.nodes[field.first.to_u64()]
+    let body = p.out.nodes[id.to_u64()-2]
+    let word = keyword.raw(p.src)
+    if keyword.kind() != N_NAME || !(word.eq("with") || word.eq("assert")) ||
+        body.kind() != N_OBJECT || body.first != field.first+1 { scoped_error(mut p,D_TYPE,field); return }
+    let j = id-2
+    while j > body.first {
+        j -= 1
+        let prop = p.out.nodes[j.to_u64()]
+        let key = p.out.nodes[prop.first.to_u64()]
+        if prop.kind() != N_PROPERTY || prop.has(F_SHORTHAND | F_COMPUTED) ||
+            (key.kind() != N_NAME && key.kind() != N_STRING) { scoped_error(mut p,D_TYPE,prop) }
+        j = prop.first
+    }
+}
+
+// In TypeScript a private access before the optional part remains valid.
+// Follow just the receiver spine. A private name in an argument or a
+// computed property expression is unrelated to this chain.
+priv fn check_private_chain(mut p: Parser, id: u32) {
+    let j = id-1
+    let private_at = NO_OWNER
+    while true {
+        let n = p.out.nodes[j.to_u64()]
+        let k = n.kind()
+        if n.first == j || !(k == N_MEMBER || k == N_INDEX || k == N_CALL || k == N_NONNULL ||
+            k == N_INSTANTIATION) { return }
+        if k == N_MEMBER && p.out.nodes[j.to_u64()-1].kind() == N_PRIVATENAME { private_at = j-1 }
+        if n.has(F_OPTIONAL) && private_at != NO_OWNER {
+            scoped_error(mut p,D_PRIVATE_CHAIN,p.out.nodes[private_at.to_u64()])
+            return
+        }
+        j = first_item(p.out,j)
+    }
+}
+
+@inline(always)
+priv fn type_word(p: Parser, head: Node) -> u32 {
+    if head.has(F_ESCAPED) { escaped_keyword(head.raw(p.src)) }
+    else { keyword(p.src,head.start.to_u64(),head.end.to_u64()) }
+}
+
+priv fn primitive_binding(mut p: Parser, id: u32) {
+    let index = item_kind(p.out,id,N_BINDING)
+    if index == NO_OWNER { return }
+    let name = p.out.nodes[index.to_u64()]
+    let word = type_word(p,name)
+    if word > T_INTRINSIC && word <= T_UNDEFINED { scoped_error(mut p,D_TYPE,name) }
+}
+
+// A type parameter starts with zero or more leaf qualifiers. Visit only
+// this prefix. Its constraint and default can contain other parameters.
+priv fn type_modifiers(mut p: Parser, id: u32, n: Node, owner: u32) {
+    let at = n.first
+    let contra = false
+    let co = false
+    let type_decl = owner == N_INTERFACE || owner == N_TYPEALIAS
+    let variance = type_decl || owner == N_CLASS || owner == N_CLASSDECLARATION
+    while at < id {
+        let q = p.out.nodes[at.to_u64()]
+        if q.kind() != N_QUALIFIER { break }
+        if q.op() == T_CONST {
+            if type_decl { scoped_error(mut p,D_MODIFIER,q) }
+        } else if q.op() == T_IN {
+            if !variance || contra || co { scoped_error(mut p,D_MODIFIER,q) }
+            contra = true
+        } else if q.op() == T_OUT {
+            if !variance || co { scoped_error(mut p,D_MODIFIER,q) }
+            co = true
+        }
+        at += 1
+    }
+}

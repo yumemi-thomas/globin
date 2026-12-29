@@ -1,0 +1,65 @@
+namespace globin
+
+/// Offsets are bytes. Line and column are zero-based. The column counts
+/// UTF-16 code units, as in the default Language Server Protocol encoding.
+@derive(Copy, Eq)
+pub struct Position {
+    pub byte: u32 = 0
+    pub line: u32 = 0
+    pub column: u32 = 0
+    pub byte_column: u32 = 0
+}
+
+/// An optional index with one sample per 256 bytes, independent of how many
+/// newlines or multibyte characters occur in the file. Keep with its source.
+pub struct SourceIndex {
+    samples: Vec<Position> = []
+    size: u64 = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn advance_position(s: [u8], mut point: Position) {
+    let i = point.byte.to_u64()
+    let c = s[i]
+    let n = width(c).to_u32()
+    if c == '\n' || (c == '\r' && ch(s,i+1) != '\n') ||
+        (c == 0xe2 && ch(s,i+1) == 0x80 && (ch(s,i+2) == 0xa8 || ch(s,i+2) == 0xa9)) {
+        point.line += 1
+        point.column = 0
+        point.byte_column = 0
+    } else {
+        point.column += if n == 4 { 2 } else { 1 }
+        point.byte_column += n
+    }
+    point.byte += n
+}
+
+priv fn positions(s: [u8]) -> SourceIndex {
+    let result = SourceIndex {size:s.len()}
+    if s.len() > 268435455 { return result }
+    result.samples.reserve((s.len() >> 8)+1)
+    let pos = Position {}
+    let edge: u64 = 0
+    while edge <= s.len() {
+        while pos.byte.to_u64() < edge { advance_position(s,mut pos) }
+        // If a sample falls in a scalar, the next scalar boundary is the
+        // earliest location that can be returned from this sample.
+        result.samples.push(pos)
+        edge += 256
+    }
+    result
+}
+
+pub fn index_source(s: str) -> SourceIndex { positions(s) }
+
+priv fn position_at(index: SourceIndex, s: [u8], offset: u32) -> Option<Position> {
+    if index.size != s.len() || offset.to_u64() > index.size || index.samples.is_empty() { return .None }
+    let point = index.samples[offset.to_u64()>>8]
+    while point.byte < offset { advance_position(s,mut point) }
+    if point.byte == offset { .Some(point) } else { .None }
+}
+
+/// Returns None if offset is outside the source or in the middle of a scalar.
+pub fn SourceIndex.locate(index: SourceIndex, s: str, offset: u32) -> Option<Position> {
+    position_at(index,s,offset)
+}

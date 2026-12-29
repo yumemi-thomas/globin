@@ -1,0 +1,119 @@
+namespace globin
+
+test "broken JSX attributes and text preserve subsequent statements" {
+    for text in ["const x=f(<C bad); let t=1;", "const x=<C a=={1}/>; let t=1;",
+        "const x=<C a=\"v\">}}}}>>}></C>; let t=1;"] {
+        let tree = parse(text,Options {language:.Tsx,attach:true})
+        assert !tree.stopped && tree.statements == 2
+        assert tree.diagnostics.len() == 1 && tree.diagnostics[0].code == D_JSX
+        let stmt = tree.nodes[tree.nodes.len()-2]
+        assert stmt.raw(text).eq("let t=1;")
+    }
+}
+
+test "EOF in a JSX expression marks every unfinished tag and reports the nearest fault" {
+    for tag in ["<X>", "<>", "<X>{", "<X a={f("] {
+        let text = tag.repeat(8192)
+        text.push("<Leaf />")
+        let t = parse(text,Options {language:.Tsx,check:true})
+        assert t.heap && !t.stopped && t.diagnostics.len() == 1
+        assert t.diagnostics[0].end.to_u64() == text.len()
+        let n: u64 = 0
+        for node in t.nodes {
+            if node.kind() == N_JSXELEMENT || node.kind() == N_JSXFRAGMENT {
+                assert node.has(F_INVALID) == (n > 0)
+                assert node.end.to_u64() == text.len()
+                assert node.start.to_u64() == (8192-n)*tag.len()
+                n += 1
+            }
+        }
+        assert n == 8193
+    }
+}
+
+test "recovery never publishes the trial operand or consumes the following comment" {
+    let text = "<X>{".repeat(512)
+    text.push("/*")
+    text.push("}</X>".repeat(512))
+    text.push("; /*tail*/ const next=2;")
+    let t = parse(text,Options {language:.Tsx,check:true,attach:true})
+    assert !t.ok() && t.heap && !t.stopped && t.statements == 2
+    assert t.diagnostics.len() == 2 && t.diagnostics[1].code == D_OPERAND
+    assert t.diagnostics[1].start == 2048 && t.diagnostics[1].end == 2050
+    assert t.comments.len() == 1 && t.comments[0].owner != NO_OWNER
+    let comment = t.comments[0]
+    assert text[comment.start.to_u64()..comment.end.to_u64()].eq("/*tail*/")
+    let holes: u32 = 0
+    for node in t.nodes {
+        assert node.end.to_u64() <= text.len()
+        if node.kind() == N_ERROR {
+            assert node.raw(text).eq("/*")
+            holes += 1
+        }
+    }
+    assert holes == 1
+    let first = parse(text,Options {language:.Tsx,max_errors:1})
+    assert first.stopped && first.diagnostics.len() == 1
+    let limit = parse(text,Options {language:.Tsx,max_depth:32})
+    assert limit.stopped && limit.diagnostics[0].code == D_DEPTH
+    let reused = parse_text("let a=1;",Options {},move t)
+    assert reused.ok() && reused.comments.is_empty() && !reused.heap
+}
+
+test "an insertion has no source width and cannot split a literal or a comment" {
+    let text = "let a=x; /*after*/ const next='v';"
+    let t = parse(text,Options {})
+    assert t.ok() && t.comments.len() == 1
+    let ok = rebase_patch(mut t,RecoveryPatch {at:6,size:0,operand:true})
+    assert ok
+    let holes: u32 = 0
+    for n in t.nodes {
+        if n.kind() == N_ERROR { assert n.start == 6 && n.end == 6; holes += 1 }
+        if n.kind() == N_STRING { assert n.raw("let a=; /*after*/ const next='v';").eq("'v'") }
+    }
+    assert holes == 1 && t.comments[0].start == 8
+    let offsets: Vec<u32> = [1,7,10,15]
+    for offset in offsets {
+        let dirty = parse("'x'; /*x*/; foo(x);", Options {})
+        assert dirty.ok()
+        let saved = dirty.nodes.len()
+        let valid = rebase_patch(mut dirty,RecoveryPatch {at:offset,size:1,operand:true})
+        assert !valid && dirty.nodes.len() == saved
+    }
+}
+
+test "missing parameter lists and a repeatedly examined type suffix are localized" {
+    let text = "async<Box<X,Y>>(x,y=".repeat(512)
+    let a = text.len()+13
+    text.push("async<BoxX,Y>>(x)")
+    text.push(")".repeat(512))
+    let t = parse(text,Options {language:.Tsx})
+    assert !t.stopped && !t.ok() && t.diagnostics[0].start.to_u64() == a
+    assert t.diagnostics[0].expected == '('
+    let s = "(x,y=".repeat(512)
+    let b = s.len()+4
+    s.push("asyn: ")
+    s.push("(x,y=".repeat(15))
+    s.push("1")
+    s.push(")".repeat(15))
+    s.push(")=>y".repeat(512))
+    let u = parse(s,Options {language:.Tsx})
+    assert !u.stopped && !u.ok() && u.diagnostics[0].start.to_u64() == b
+    assert u.diagnostics[0].expected == ')'
+}
+
+test "a missing JSX close leaves the matching parent and following statement intact" {
+    let opts = Options {language:.Tsx,attach:true}
+    for source in ["const t=<UI.Tile><B></ /*name*/ UI.Tile>;\nlet next=42;",
+        "const t=<><A>{f(0)}<C></>;\nlet next=42;",
+        "const t=<X>{?</X>;\nlet next=42;",
+        "const t=<X>{foo.bar</X>;\nlet next=42;"] {
+        let t = parse(source,opts)
+        assert !t.ok() && !t.stopped && t.statements == 2
+        assert t.nodes[t.nodes.len()-2].raw(source).eq("let next=42;")
+    }
+    let comments = parse("const t=<P><X></ /*name*/ P>;",opts)
+    assert comments.comments.len() == 1 && comments.comments[0].owner != NO_OWNER
+    assert parse("const t=<P>{s</P>/.test(str)}</P>;",opts).ok()
+    assert parse("const t=<P>{s</b/.test(str)}</P>;",opts).ok()
+}

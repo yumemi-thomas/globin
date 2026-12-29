@@ -1,0 +1,460 @@
+namespace globin
+
+// One-hot categories for the initial byte. START maps possible trivia
+// to zero. BYTE_KIND is used after the complete trivia scanner.
+priv const B_DIGIT: u8 = 8
+priv const B_QUOTE: u8 = 16
+priv const B_OPERATOR: u8 = 32
+priv const B_FIXED: u8 = 64
+priv const B_LETTER: u8 = 128
+
+@inline(always) @overflow(wrap)
+priv fn suffix(s: [u8], mut end: u64, plain: u32, assign: u32) -> u32 {
+    if ch(s,end) == '=' { end += 1; return assign }
+    plain
+}
+
+@overflow(wrap)
+priv fn punct(s: [u8], c: u8, mut i: u64) -> u32 {
+    let b = ch(s,i)
+    if b == '=' {
+        i += 1
+        match c {
+            '=' => suffix(s,mut i,T_EQ,T_SEQ)
+            '!' => suffix(s,mut i,T_NE,T_SNE)
+            '<' => T_LE
+            '>' => T_GE
+            '+' => T_ADDASSIGN
+            '-' => T_SUBASSIGN
+            '*' => T_MULASSIGN
+            '/' => T_DIVASSIGN
+            '%' => T_MODASSIGN
+            '&' => T_BITANDASSIGN
+            '|' => T_BITORASSIGN
+            '^' => T_XORASSIGN
+            _ => { i -= 1; c.to_u32() }
+        }
+    } else if c == b {
+        i += 1
+        match c {
+            '+' => T_INC
+            '-' => T_DEC
+            '*' => suffix(s,mut i,T_POW,T_POWASSIGN)
+            '>' => {
+                if ch(s,i) == '>' { i += 1; suffix(s,mut i,T_URS,T_URSASSIGN) }
+                else { suffix(s,mut i,T_RS,T_RSASSIGN) }
+            }
+            '<' => suffix(s,mut i,T_LS,T_LSASSIGN)
+            '&' => suffix(s,mut i,T_AND,T_ANDASSIGN)
+            '|' => suffix(s,mut i,T_OR,T_ORASSIGN)
+            '?' => suffix(s,mut i,T_COAL,T_COALASSIGN)
+            '.' => {
+                if ch(s,i) == '.' { i += 1; T_ELLIPSIS }
+                else { i -= 1; c.to_u32() }
+            }
+            _ => { i -= 1; c.to_u32() }
+        }
+    } else if c == '=' && b == '>' { i += 1; T_ARROW }
+    else if c == '?' && b == '.' && !decimal(ch(s,i+1)) { i += 1; T_OPT }
+    else { c.to_u32() }
+}
+
+@inline(never) @overflow(wrap)
+priv fn odd_token(mut p: Parser, i: u64, c: u8) -> u32 {
+    if c == '#' {
+        let b = ch(p.src,i+1)
+        if name_start(b) || b == '\\' || b >= 128 {
+            let _ignore = name_token(mut p,i+1,name_start(b))
+            return T_HASHNAME
+        }
+    } else if c == '\\' || c >= 128 { return name_token(mut p,i,false) }
+    else if c < 32 || c == 127 {
+        // One invalid token for a contiguous run of non-whitespace controls.
+        while p.end.to_u64() < p.src.len() {
+            let b = p.src[p.end.to_u64()]
+            if (b >= 32 && b != 127) || (b >= 9 && b <= 13) { break }
+            p.end += 1
+        }
+    }
+    T_INVALID
+}
+
+@inline(never) @overflow(wrap)
+priv fn odd_word(mut p: Parser, i: u64) {
+    p.k = name_token(mut p,i,true)
+}
+
+// Common path for fixed tokens and ASCII identifiers. Keep the next
+// delimiter in the same mask window and transfer uncommon work at its
+// current position, preserving trivia and scanner state on every route.
+@inline(never) @overflow(wrap)
+priv fn bump(mut p: Parser) {
+    if p.scan_mode != 0 {
+        if p.scan_mode == 2 { return }
+        let at = p.end.to_u64()
+        if at+1 < p.src.len() && one_token(mut p,at,p.src[at],p.src[at+1]) { return }
+    }
+    let start = p.end.to_u64()
+    p.prev = start.to_u32()
+    p.lf = false
+    p.token_flags = 0
+    let i = start
+    let c: u8 = 0
+    if i+1 < p.src.len() {
+        let next = p.src[i+1]
+        c = p.src[i]
+        if c == ' ' { i += 1; c = next }
+    } else {
+        if i >= p.src.len() { p.at = p.src.len().to_u32(); p.end = p.at; p.k = T_EOF; return }
+        c = p.src[i]
+    }
+    if c == '\n' && i+1 < p.src.len() {
+        // The line starts one byte after LF, regardless of its indent.
+        // Issue the classification while counting that indentation.
+        if i+65 <= p.src.len() {
+            p.mask_at = i+1
+            p.mask = breaks64(p.src,i+1)
+        }
+        p.lf = true
+        i = if p.src[i+1] == '\t' { tabs(p.src,i+1) } else { spaces(p.src,i+1) }
+        if i >= p.src.len() { p.at = i.to_u32(); p.end = i.to_u32(); p.k = T_EOF; return }
+        c = p.src[i]
+    }
+    let category = START[c.to_u64()]
+    p.at = i.to_u32()
+    if (category & B_FIXED) != 0 { p.end = (i+1).to_u32(); p.k = c.to_u32(); return }
+    if (category & B_LETTER) == 0 { other_byte(mut p,i,c,category); return }
+    if i+8 > p.src.len() { odd_word(mut p,i); return }
+    let distance = i-p.mask_at
+    let mask = p.mask >> (distance & 63)
+    if distance >= 64 || mask == 0 {
+        if i+64 > p.src.len() { odd_word(mut p,i); return }
+        mask = breaks64(p.src,i)
+        p.mask = mask
+        p.mask_at = i
+        if mask == 0 { odd_word(mut p,i); return }
+    }
+    let n = mask.trailing_zeros()
+    let stop = i+n
+    let id = candidate(std.bytes.load_u64_le(p.src,i),n)
+    let right = ch(p.src,stop)
+    if id == 0 || right >= 128 || right == 92 { odd_word(mut p,i); return }
+    p.end = stop.to_u32()
+    p.k = id
+}
+
+@inline(never) @overflow(wrap)
+priv fn other_byte(mut p: Parser, start: u64, byte: u8, kind: u8) {
+    let i = start
+    let c = byte
+    let category = kind
+    if category == 0 || (!p.module && (c == '<' || c == '-')) {
+        i = skip(mut p,i)
+        if i >= p.src.len() || p.out.stopped { p.at = p.src.len().to_u32(); p.end = p.at; p.k = T_EOF; return }
+        c = p.src[i]
+        category = BYTE_KIND[c.to_u64()]
+    }
+    p.at = i.to_u32()
+    if (category & B_FIXED) != 0 { p.end = (i+1).to_u32(); p.k = c.to_u32(); return }
+    if (category & B_LETTER) != 0 {
+        p.k = name_token(mut p,i,true)
+        return
+    }
+    if (category & B_OPERATOR) != 0 {
+        let b = ch(p.src,i+1)
+        if c == '.' && decimal(b) {
+            let token = scan_number(mut p,i)
+            if !p.out.stopped { p.k = token }
+            return
+        }
+        let to = i+1
+        let op = punct(p.src,c,mut to)
+        p.end = to.to_u32()
+        p.k = op
+        return
+    }
+    // A nonzero decimal digit plus up to eight further digits. Clearing
+    // high bits before adding keeps each byte independent. Either a high
+    // input bit, a value below 48 or one at least 58 stops the run.
+    // A leading zero can only end immediately. Separators, radix markers,
+    // exponents, dots, n and possible identifier parts take the full path.
+    if category == B_DIGIT {
+        let j = i+1
+        if c != '0' && j+8 <= p.src.len() {
+            let x = std.bytes.load_u64_le(p.src,j)
+            let a = x & 0x7f7f7f7f7f7f7f7f
+            let invalid = (x | (a+0x4646464646464646) | ~(a+0x5050505050505050)) & 0x8080808080808080
+            j += invalid.trailing_zeros() >> 3
+        }
+        if j < p.src.len() && DEC_END[p.src[j].to_u64()] != 0 {
+            p.end = j.to_u32()
+            p.k = T_NUM
+            return
+        }
+    }
+    // Accept only a quote before every escape or line break.
+    if category == B_QUOTE && i+17 <= p.src.len() {
+        let x = std.simd.u8x16.load(p.src,i+1)
+        let quote = (x == std.simd.u8x16.splat(c)).bitmask()
+        let other = ((x == std.simd.u8x16.splat('\\')) | (x == std.simd.u8x16.splat('\n')) | (x == std.simd.u8x16.splat('\r'))).bitmask()
+        let n = quote.trailing_zeros()
+        if n < other.trailing_zeros() {
+            p.end = (i+2+n.to_u64()).to_u32()
+            p.k = T_STR
+            return
+        }
+    }
+    p.end = (i+1).to_u32()
+    let k = match category {
+        B_DIGIT => scan_number(mut p,i)
+        B_QUOTE => { scan_string(mut p,i,c); T_STR }
+        _ => odd_token(mut p,i,c)
+    }
+    if !p.out.stopped { p.k = k }
+}
+@inline(always)
+priv fn eat(mut p: Parser, k: u32) -> bool {
+    if p.k != k { return false }
+    if k >= T_KEYWORD && p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+    if k == ')' || k == '}' || k == ']' { after_close(mut p) } else { bump(mut p) }
+    true
+}
+@inline(always)
+priv fn need(mut p: Parser, k: u32) {
+    if !eat(mut p,k) { expected(mut p,k) }
+}
+@inline(always)
+priv fn token(mut p: Parser, tag: u32) {
+    if (tag == N_STRING || tag == N_NUMBER) && (p.token_flags & F_LEGACY) != 0 && flag(p,STRICT) {
+        error_at(mut p,D_STRICT)
+    }
+    leaf(mut p,p.at.to_u64(),p.end.to_u64(),tag | p.token_flags)
+    after_word(mut p)
+}
+@inline(always)
+priv fn ahead(mut p: Parser, no_line: bool) -> u32 {
+    let m = mark(p)
+    p.trial += 1
+    bump(mut p)
+    p.trial -= 1
+    let t = if no_line && p.lf { T_EOF } else { p.k }
+    rewind(mut p,m)
+    t
+}
+@inline(always)
+priv fn semicolon(mut p: Parser) {
+    if p.k == ';' { bump(mut p) }
+    else if !p.lf && p.k != '}' && p.k != T_EOF { error_at(mut p,D_SEMICOLON) }
+}
+@cold
+priv fn bad(mut p: Parser, code: u32) {
+    let a = p.at.to_u64()
+    let b = p.end.to_u64()
+    problem(mut p,code,a,b,0)
+    leaf(mut p,a,b,N_ERROR)
+    bump(mut p)
+}
+@inline(always)
+priv fn progress(mut p: Parser, a: u64) {
+    if p.at.to_u64() == a && p.k != T_EOF { bad(mut p,D_UNEXPECTED) }
+}
+
+// The ambiguous from in "import type from from" can itself be the local name.
+priv fn from_is_binding(mut p: Parser) -> bool {
+    let saved = mark(p)
+    p.trial += 1
+    bump(mut p)
+    bump(mut p)
+    let result = p.k == T_FROM || (p.ts && p.k == '=')
+    p.trial -= 1
+    rewind(mut p,saved)
+    result
+}
+
+priv fn for_variable(mut p: Parser) -> bool {
+    if p.k != T_USING || ahead(mut p,true) != T_OF { return variable_start(mut p) }
+    let saved = mark(p)
+    p.trial += 1
+    bump(mut p)
+    bump(mut p)
+    let yes = p.k == '=' || p.k == ',' || (p.ts && p.k == ':')
+    p.trial -= 1
+    rewind(mut p,saved)
+    yes
+}
+
+@inline(always)
+priv fn end_expr(k: u32, level: u32) -> bool {
+    let t = END_TABLE[k.to_u64()]
+    t == 1 || (t == 2 && level > SEQ)
+}
+
+// Single delimiters, optionally after a space, need no general token dispatch.
+// The assignment fast path is profitable after names and literals.
+@inline(always)
+priv fn after_word(mut p: Parser) { after_delimiter(mut p,true) }
+@inline(always)
+priv fn after_close(mut p: Parser) { after_delimiter(mut p,false) }
+
+@inline(always) @overflow(wrap)
+priv fn after_delimiter(mut p: Parser, assignment: bool) {
+    let end = p.end.to_u64()
+    if p.scan_mode == 1 && end+1 < p.src.len() && one_token(mut p,end,p.src[end],p.src[end+1]) { return }
+    let i = end
+    if i < p.src.len() {
+        let c = p.src[i]
+        if c == ' ' && i+1 < p.src.len() { i += 1; c = p.src[i] }
+        if (BYTE_KIND[c.to_u64()] & B_FIXED) != 0 || (c == '.' && name_start(ch(p.src,i+1))) ||
+            (assignment && c == '=' && ch(p.src,i+1) == ' ') {
+            p.prev = end.to_u32()
+            p.at = i.to_u32()
+            p.end = (i+1).to_u32()
+            p.k = c.to_u32()
+            p.lf = false
+            p.token_flags = 0
+            return
+        }
+    }
+    bump(mut p)
+}
+
+// A dot followed immediately by an unescaped ASCII property. IdentifierName
+// accepts every keyword, so no keyword lookup or binding check is necessary.
+@inline(never) @overflow(wrap)
+priv fn quick_member(mut p: Parser) -> bool {
+    let start = p.end.to_u64()
+    if start >= p.src.len() || !name_start(p.src[start]) { return false }
+    let i = ascii_end(mut p,start)
+    let c = ch(p.src,i)
+    if c >= 128 || c == '\\' { return false }
+    leaf(mut p,start,i,N_NAME)
+    p.end = i.to_u32()
+    after_word(mut p)
+    true
+}
+
+// Consume an entire atomic argument when the next byte already closes it.
+// Preserve caller depth checks and lexical validation for every other case.
+@inline(always) @overflow(wrap)
+priv fn easy_end(mut p: Parser, level: u32) -> bool {
+    let item = ATOM_KIND[p.k.to_u64()].to_u32()
+    if item == 0 || p.token_flags != 0 || p.end.to_u64() >= p.src.len() { return false }
+    let c = p.src[p.end.to_u64()]
+    if !end_expr(c.to_u32(),level) || p.depth >= DIRECT_DEPTH || p.depth >= p.options.max_depth { return false }
+    leaf(mut p,p.at.to_u64(),p.end.to_u64(),item)
+    p.prev = p.end
+    p.at = p.end
+    p.end += 1
+    p.lf = false
+    p.k = c.to_u32()
+    true
+}
+
+@cold
+priv fn statement_boundary(k: u32) -> bool {
+    match k {
+        T_CONST | T_VAR | T_RETURN | T_THROW | T_EXPORT | T_IF | T_ELSE | T_CASE | T_DEFAULT |
+        T_CATCH | T_FINALLY | T_TRY | T_DO | T_FOR | T_WHILE | T_WITH | T_SWITCH | T_BREAK |
+        T_CONTINUE | T_DEBUGGER => true
+        _ => false
+    }
+}
+
+// A same-line identifier following const or var cannot continue a
+// property, class field or standalone type name. Preserve the declaration.
+priv fn declaration_after_gap(mut p: Parser) -> bool {
+    (p.k == T_CONST || p.k == T_VAR) && ahead(mut p,true) == T_ID
+}
+@cold
+priv fn damaged_head(p: Parser) -> bool {
+    let count = p.out.diagnostics.len()
+    if count == 0 { return false }
+    let old = p.out.diagnostics[count-1]
+    old.start == p.at && (old.code == D_EXPECTED || old.code == D_UNEXPECTED || old.code == D_TYPE)
+}
+
+// A negative probe may avoid a speculative token. Leave comments,
+// Unicode, extra trivia and legacy script comments to the normal lexer.
+// These two bytes fit inside the lookahead recorded by each statement anchor.
+@inline(always)
+priv fn next_lead(p: Parser) -> u8 {
+    let i = p.end.to_u64()
+    if i >= p.src.len() { return ';' }
+    let c = p.src[i]
+    if c == ' ' && i+1 < p.src.len() { c = p.src[i+1] }
+    c
+}
+@inline(always)
+priv fn maybe_ahead(p: Parser, want: u8) -> bool {
+    let c = next_lead(p)
+    c == want || START[c.to_u64()] == 0 || (!p.module && (c == '<' || c == '-'))
+}
+
+// Postfix '.' with an adjacent property is frequent after an identifier.
+// Fold at most one such property. Longer chains go through the Pratt loop.
+// Punctuation, private keys and non-ASCII or escaped names take the normal path.
+@inline(always) @overflow(wrap)
+priv fn first_property(mut p: Parser, first: u64, a: u64) {
+    let i = p.end.to_u64()
+    if i+1 < p.src.len() && p.src[i] == '.' && name_start(p.src[i+1]) {
+        let e = ascii_end(mut p,i+1)
+        let delim = ch(p.src,e)
+        if delim < 128 && delim != '\\' {
+            leaf(mut p,i+1,e,N_NAME)
+            put(mut p,first,a,e,N_MEMBER)
+            p.end = e.to_u32()
+        }
+    }
+    after_word(mut p)
+}
+
+// Every ordinary name is a legal key, even when it is a keyword.
+@inline(always)
+priv fn quick_key_start(mut p: Parser) -> bool {
+    let c = next_lead(p)
+    if name_start(c) || c == '[' { return true }
+    key_start(ahead(mut p,false))
+}
+
+// A same-line statement often starts a fresh run of identifiers.
+// This hint never consumes bytes. Long runs and rewinds still use the
+// validated mask offset and fall back at any uncertain boundary.
+@inline(always) @overflow(wrap)
+priv fn refresh_statement_mask(mut p: Parser) {
+    let i = p.end.to_u64()
+    if !p.lf && i+64 <= p.src.len() {
+        p.mask = breaks64(p.src,i)
+        p.mask_at = i
+    }
+}
+
+// Count four 64-byte samples starting at the odd eighths of the file.
+// Strings and comments can fool the whitespace heuristic. The tables
+// below independently prove every accepted transition.
+@inline(never) @overflow(wrap)
+priv fn compact_input(s: [u8]) -> bool {
+    if s.len() < 1024 { return false }
+    let stride = s.len() >> 3
+    let count: u64 = 0
+    for j in 0..4 {
+        let at = (2*j+1)*stride
+        let x = std.simd.u8x64.load(s,at)
+        count += (x <= std.simd.u8x64.splat(32)).bitmask().popcount()
+    }
+    count < 26
+}
+
+// One bit per class in the left table, a set of allowed classes in the
+// right table. The low byte is the exact token, ignored by the test.
+@inline(always) @overflow(wrap)
+priv fn one_token(mut p: Parser, start: u64, c: u8, next: u8) -> bool {
+    let unit = ONE_HEAD[c.to_u64()]
+    if (unit & ONE_AFTER[next.to_u64()]) == 0 { return false }
+    p.prev = p.end
+    p.lf = false
+    p.token_flags = 0
+    p.at = start.to_u32()
+    p.end = (start+1).to_u32()
+    p.k = unit & 255
+    true
+}

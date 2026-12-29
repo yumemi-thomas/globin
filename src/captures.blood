@@ -1,0 +1,125 @@
+namespace globin
+
+// A TS internal module can export a variable named await. Emission accesses
+// N.await even inside a function or a later reopening of N. An unexported
+// declaration hides that rewrite. Check this single reserved name, without
+// requiring a symbol table for all references or a type checker.
+//
+// Each segment owns one entry shared across its merged declarations. Each
+// declaration has a private child for its unexported names. Parent indices
+// strictly decrease. Propagate visibility once after seeing every declaration,
+// independent of source order, then check all pending references in one pass.
+@derive(Copy)
+priv struct CapturePath {
+    parent: u32
+    resolves: bool = false
+    shadow: bool = false
+}
+@derive(Copy)
+priv struct CaptureScope {
+    first: u32
+    shared: u32
+    local: u32
+    ambient: bool
+}
+
+priv fn defines_await(p: Parser, mut work: Vec<u32>, id: u32, n: Node) -> bool {
+    work.clear()
+    let j = id
+    while j > n.first {
+        j -= 1
+        let decl = p.out.nodes[j.to_u64()]
+        if decl.kind() == N_VARIABLEITEM { work.push(first_item(p.out,j)) }
+        j = decl.first
+    }
+    while !work.is_empty() {
+        let at = work.pop() ?? NO_OWNER
+        if at == NO_OWNER { continue }
+        let item = p.out.nodes[at.to_u64()]
+        if item.kind() == N_BINDING {
+            if spelling(item,p.src,"await") { return true }
+        } else { pattern_step(p.out,mut work,at,item,item.kind()) }
+    }
+    false
+}
+
+priv fn await_ref(n: Node, src: [u8]) -> bool {
+    (n.kind() == N_IDENTIFIER || n.kind() == N_LABEL) && n.end-n.start >= 5 && spelling(n,src,"await")
+}
+
+@cold
+priv fn resolve_captures(mut p: Parser, mut c: Scopes) {
+    let paths: Vec<CapturePath> = [CapturePath {parent:0}]
+    let frames: Vec<CaptureScope> = [CaptureScope {first:0,shared:0,local:0,ambient:false}]
+    let groups: Map<u64,u32> = Map.new()
+    let refs: Vec<u64> = []
+    let i = p.out.root()
+    while i > 0 && !p.out.stopped {
+        i -= 1
+        while i < frames[frames.len()-1].first { frames.truncate(frames.len()-1) }
+        let scope = frames[frames.len()-1]
+        let n = p.out.nodes[i.to_u64()]
+        let k = n.kind()
+        if k == N_NAMESPACE || k == N_ENUM {
+            let id = item_kind(p.out,i,N_BINDING)
+            if id == NO_OWNER { i = n.first; continue }
+            let end = if k == N_NAMESPACE { p.out.nodes[i.to_u64()-1].first } else { id+1 }
+            let public_member = scope.ambient || p.out.nodes[i.to_u64()+1].kind() == N_EXPORT
+            let parent = if public_member { scope.shared } else { scope.local }
+            let j = id
+            while j < end {
+                let name = p.out.nodes[j.to_u64()]
+                if parent != 0 && (scope.ambient || n.has(F_DECLARE)) && (j > id || public_member) &&
+                    !n.has(F_TYPEONLY) && spelling(name,p.src,"await") { paths[parent.to_u64()].resolves = true }
+                let who = intern(mut c,name,p.src)
+                let key = scope_key(parent,who)
+                if groups.lookup(key) is .Some(found) { parent = found }
+                else {
+                    let next = paths.len().to_u32()
+                    paths.push(CapturePath {parent})
+                    groups.insert(key,next)
+                    parent = next
+                }
+                j += 1
+            }
+            let local = paths.len().to_u32()
+            paths.push(CapturePath {parent})
+            let ambient = scope.ambient || n.has(F_DECLARE) || (k == N_ENUM && n.has(F_PREFIX))
+            frames.push(CaptureScope {first:n.first,shared:parent,local,ambient})
+        } else if k == N_ENUMMEMBER && n.first < i {
+            if spelling(p.out.nodes[n.first.to_u64()],p.src,"await") { paths[scope.shared.to_u64()].resolves = true }
+        } else if scope.shared != 0 && (k == N_VARIABLE || k == N_FUNCTIONDECLARATION || k == N_CLASSDECLARATION) {
+            let exported = scope.ambient || p.out.nodes[i.to_u64()+1].kind() == N_EXPORT
+            if exported || n.has(F_DECLARE) {
+                let found = false
+                if k == N_VARIABLE { found = defines_await(p,mut c.patterns,i,n) }
+                else {
+                    let binding = item_kind(p.out,i,N_BINDING)
+                    found = binding != NO_OWNER && spelling(p.out.nodes[binding.to_u64()],p.src,"await")
+                }
+                if found {
+                    if exported { paths[scope.shared.to_u64()].resolves = true }
+                    else { paths[scope.local.to_u64()].shadow = true }
+                }
+            }
+        } else if !scope.ambient && await_ref(n,p.src) {
+            refs.push(scope_key(if k == N_LABEL { 0 } else { scope.local },i))
+        }
+    }
+    for index in 1..paths.len() {
+        let path = paths[index]
+        if !path.shadow && paths[path.parent.to_u64()].resolves { paths[index].resolves = true }
+    }
+    for key in refs {
+        if p.out.stopped { break }
+        if !paths[key >> 32].resolves { scoped_error(mut p,D_IDENTIFIER,p.out.nodes[key & 0xffffffff]) }
+    }
+}
+
+priv fn check_captures(mut p: Parser, mut c: Scopes) {
+    // Usually even a file with namespaces has no await identifier. No
+    // auxiliary map, stack or list is allocated on that path.
+    for i in 0..p.out.nodes.len() {
+        if await_ref(p.out.nodes[i],p.src) { resolve_captures(mut p,mut c); return }
+    }
+}

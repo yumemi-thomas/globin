@@ -1,0 +1,84 @@
+namespace globin
+
+// Two words for every 64 nodes. The value visitor lends these to C.
+@repr(C) @derive(Copy)
+priv struct ChangeSet {
+    mask: u64
+    offset: u64
+}
+
+/// Reusable storage for eagerly evaluating literal values. O(1) lookup by
+/// original node ID. Keep it with the corresponding tree and source.
+pub struct Values {
+    groups: Vec<ChangeSet> = []
+    slots: Vec<u64> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+pub fn Values.capacity_bytes(v: Values) -> u64 {
+    v.groups.cap()*16 + v.slots.cap()*8 + v.data.cap()
+}
+pub fn Values.len(v: Values) -> u64 { v.slots.len() }
+
+/// Evaluate numbers and cooked text. Source-identical values stay as spans.
+/// One occupancy word and one rank base per 64 nodes map IDs to payloads.
+@overflow(wrap)
+pub fn Tree.materialize(t: Tree, src: [u8], move reuse: Values) -> Values {
+    reuse.groups.clear()
+    reuse.slots.clear()
+    reuse.data.clear()
+    let scratch = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let count = t.nodes.len()
+    let capacity = (count+63)>>6
+    if reuse.groups.cap() < capacity { reuse.groups.reserve(capacity) }
+    while cursor < count {
+        let stop = if cursor+64 < count { cursor+64 } else { count }
+        let bits: u64 = 0
+        let base = reuse.slots.len()
+        while cursor < stop {
+            let id = cursor
+            cursor += 1
+            let n = t.nodes[id]
+            let k = n.kind()
+            if k == N_NUMBER {
+                if n.has(F_INVALID) { continue }
+                let x = numeric(n.raw(src),n.has(F_PREFIX))
+                reuse.slots.push(x.to_bits())
+            } else if (n.has(F_ESCAPED) || k == N_BIGINT) && text_kind(k) {
+                if !n.decode_into(src,mut scratch) { continue }
+                let start = reuse.data.len()
+                reuse.data.push_bytes(scratch.view_of())
+                reuse.slots.push((start<<32) | reuse.data.len())
+            } else { continue }
+            bits |= 1u64 << (id&63)
+        }
+        reuse.groups.push(ChangeSet {mask:bits,offset:base})
+    }
+    move reuse
+}
+@inline(always) @overflow(wrap)
+priv fn payload(v: Values, id: u32) -> Option<u64> {
+    let chunk = id.to_u64()>>6
+    if chunk >= v.groups.len() { return .None }
+    let g = v.groups[chunk]
+    let bit = 1u64 << (id.to_u64()&63)
+    if (g.mask & bit) == 0 { return .None }
+    let at = g.offset + (g.mask & (bit-1)).popcount()
+    .Some(v.slots[at])
+}
+pub fn Values.number(v: Values, t: Tree, id: u32) -> Option<f64> {
+    if id.to_u64() >= t.nodes.len() || t.nodes[id.to_u64()].kind() != N_NUMBER { return .None }
+    if payload(v,id) is .Some(bits) { return .Some(std.f64.from_bits(bits)) }
+    .None
+}
+/// Decoded WTF-8 text, or None for a non-text node or uncooked tagged chunk.
+pub fn Values.text(v: Values, t: Tree, src: [u8], id: u32) -> Option<[u8]> {
+    if id.to_u64() >= t.nodes.len() { return .None }
+    let n = t.nodes[id.to_u64()]
+    if !text_kind(n.kind()) || n.has(F_INVALID) { return .None }
+    if !n.has(F_ESCAPED) && n.kind() != N_BIGINT { return .Some(n.content(src)) }
+    if payload(v,id) is .Some(pair) {
+        return .Some(v.data.view_range(pair>>32,pair&0xffffffff))
+    }
+    .None
+}

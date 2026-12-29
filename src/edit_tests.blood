@@ -1,0 +1,116 @@
+namespace globin
+
+priv fn tree_eq(a: Tree, b: Tree) -> bool {
+    a.statements == b.statements && a.stopped == b.stopped && a.heap == b.heap &&
+        a.nodes.view_of().eq(b.nodes.view_of()) && a.comments.view_of().eq(b.comments.view_of()) &&
+        a.diagnostics.view_of().eq(b.diagnostics.view_of())
+}
+priv fn filler() -> str {
+    let s = ""
+    for _ in 0..700 { s.push("foo(x); /*π*/\n") }
+    s
+}
+priv fn version(body: str) -> str {
+    let s = "before(); const f = (x: number) => { "
+    s.push("/*a*/ first(); const n = 5;\n")
+    s.push(body)
+    s.push("\nlast(); // b\n return x; }; after();\n")
+    s.push(filler())
+    s
+}
+test "nested edit in a function moves later siblings and enclosing ends" {
+    let opts = Options {language:.Ts,check:true,attach:true}
+    let d = document(version("let α = 3;"),opts)
+    assert d.tree().ok()
+    for s in ["let α = x ** 2; /*λ*/ let z = α;", "x++;", "x--;", "let α = 3;"] {
+        let new_text = version(s)
+        let expected = parse(new_text,opts)
+        d = reparse(move d,move new_text)
+        if d.last_update().kind != .Splice { dbg(d.last_update().start) }
+        assert d.last_update().kind == .Splice
+        assert expected.ok() && tree_eq(d.tree(),expected)
+        assert d.last_update().start > 20
+    }
+}
+test "stale and non-scalar edit ranges are ignored" {
+    let input = "let π=1; "
+    input.push(filler())
+    let d = document(input.clone(),Options {})
+    d = apply_edit(move d,input.clone(),Edit {start:5,before:5,after:5})
+    assert d.last_update().kind == .InvalidRange
+    d = apply_edit(move d,version("x++;"),Edit {start:1,before:4,after:3})
+    assert d.last_update().kind == .InvalidRange
+    assert tree_eq(d.tree(),parse(d.text(),d.options()))
+}
+test "no empty splice, no reuse on errors, no stale directive" {
+    let policy = Policy {minimum:0,fraction:1}
+    let opts = Options {language:.Ts,goal:.Script,check:true,attach:true}
+    let session = full_session("a();",opts,policy,Session {},.Initial)
+    let prev = "a();"
+    for s in ["","/* just trivia */", "let x = ", "a();", "a(); b();", "'use strict'; with(o)f()",
+        "'hello'; with(o)f()", "let x; let x;", "let y; let x;", "/*", "if(x){x();}", "if(x){}"] {
+        let e = difference(prev,s)
+        session = update_session(s,opts,policy,move session,e)
+        assert tree_eq(session.tree,parse(s,opts))
+        prev = s.clone()
+    }
+}
+
+test "range replacement owns the next source and rejects split scalars" {
+    let d = document("let π = 124;",Options {})
+    d = replace_range(move d,4,5,"a")
+    assert d.last_update().kind == .InvalidRange && d.text() == "let π = 124;"
+    d = replace_range(move d,4,6,"aardvark")
+    assert d.text() == "let aardvark = 124;"
+    assert tree_eq(d.tree(),parse(d.text(),d.options()))
+}
+
+test "incremental rewind work follows direct to heap transitions" {
+    let opts = Options {language:.Tsx,attach:true,check:true}
+    let island = "async(x=async(x=z"
+    for _ in 0..67 { island.push(" ") }
+    island.push("))")
+    let warm = ""
+    for _ in 0..12 {
+        warm.push("f();")
+        warm.push(island)
+        warm.push(";\n")
+    }
+    warm.push("f();f();")
+    let pos = warm.len().to_u32()
+    warm.push("a")
+    for _ in 1..island.len() { warm.push(" ") }
+    warm.push(";g();g();\n//")
+    for _ in 0..137 { warm.push("p") }
+    warm.push("\n")
+    let d = document(move warm,opts)
+    assert d.tree().ok() && !d.tree().heap
+    d = replace_range(move d,pos,pos+island.len().to_u32(),island)
+    assert d.tree().ok() && d.tree().heap
+    assert d.last_update().kind == .Budget
+    assert tree_eq(d.tree(),parse(d.text(),opts))
+}
+
+priv fn reopened_module(key: str, body: str) -> str {
+    let s = "warmup(); first(); namespace N {export const "
+    s.push(key)
+    s.push("=1;} next(); middle(); namespace N {export function f(){ head(); mid(); ")
+    s.push(body)
+    s.push(" end(); return await; }} after();\n")
+    s.push(filler())
+    s
+}
+
+test "edited declarations recheck untouched namespace references" {
+    let opts = Options {language:.Ts,check:true,attach:true}
+    let d = document(reopened_module("await","a();"),opts)
+    assert d.tree().ok()
+    d = reparse(move d,reopened_module("await","const x=await;"))
+    assert d.last_update().kind == .Splice
+    assert d.tree().ok() && tree_eq(d.tree(),parse(d.text(),opts))
+    d = reparse(move d,reopened_module("await","a();"))
+    assert d.tree().ok() && tree_eq(d.tree(),parse(d.text(),opts))
+    d = reparse(move d,reopened_module("other","a();"))
+    assert !d.tree().ok() && tree_eq(d.tree(),parse(d.text(),opts))
+    assert d.last_update().kind == .Diagnostics
+}

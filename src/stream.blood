@@ -1,0 +1,140 @@
+namespace globin
+
+priv struct Replacement {
+    start: u32
+    end: u32
+    text: str
+}
+
+pub fn update_name(kind: UpdateKind) -> str {
+    match kind {
+        .Initial => "Initial"
+        .Splice => "Splice"
+        .Same => "Same"
+        .Small => "Small"
+        .InvalidRange => "InvalidRange"
+        .PriorErrors => "PriorErrors"
+        .Heap => "Heap"
+        .Context => "Context"
+        .Budget => "Budget"
+        .Resync => "Resync"
+        .Diagnostics => "Diagnostics"
+    }
+}
+
+priv fn write_version(doc: Document, path: str, revision: u64, full: bool,
+    mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = doc.last_update()
+    json_into(doc.tree(),doc.text(),path,full,mut out)
+    // Replace the final object terminator and newline with two extra fields.
+    out.truncate(out.len()-2)
+    out.push_str(",\"revision\":")
+    out.push_u64(revision)
+    out.push_str(",\"update\":{\"kind\":")
+    std.json.push_str(mut out,update_name(v.kind))
+    out.push_str(",\"start\":")
+    out.push_u64(v.start.to_u64())
+    out.push_str(",\"end\":")
+    out.push_u64(v.end.to_u64())
+    out.push_str(",\"removed\":")
+    out.push_u64(v.removed.to_u64())
+    out.push_str(",\"inserted\":")
+    out.push_u64(v.inserted.to_u64())
+    out.push_str(",\"repaired\":")
+    out.push_u64(v.repaired.to_u64())
+    out.push_str("}}\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// Read the three fields directly. Reject duplicate or unknown keys,
+// unpaired surrogates, out-of-range integers and trailing documents.
+// In particular no replacement character may silently change source text.
+priv fn read_edit(line: [u8]) -> Option<Replacement> fails { std.json.Bad } {
+    let reader = std.json.Pull.with_surrogates(line,.Reject)
+    reader.enter_object()?
+    let key_buf = std.bytes.Bytes.new()
+    let seen: u32 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    let text = ""
+    while true {
+        let .Some(key) = reader.next_field_key_bytes(mut key_buf)? else { break }
+        let bit: u32 = if key.eq("start") { 1 } else if key.eq("end") { 2 }
+            else if key.eq("text") { 4 } else { 0 }
+        if bit == 0 || (bit & seen) != 0 { return .None }
+        seen |= bit
+        if bit == 1 { start = reader.read_u64()? }
+        else if bit == 2 { end = reader.read_u64()? }
+        else { text = reader.read_str()? }
+    }
+    if seen != 7 || !reader.at_end() || start > MAX_SOURCE || end > MAX_SOURCE { return .None }
+    .Some(Replacement {start:start.to_u32(),end:end.to_u32(),text:move text})
+}
+
+priv fn decode_edit(line: [u8]) -> Option<Replacement> {
+    try { read_edit(line)? } catch { std.json.Bad { .. } => .None }
+}
+
+// Read a bounded NDJSON record at a time. Preserve a partial scalar across
+// reads, drain every full line before blocking again, and emit synchronously.
+priv fn edit_stream(path: str, opts: Options, full: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = ""
+    if path != "-" {
+        let input = std.sys.Fs.read(path)?
+        if input.len() > MAX_SOURCE {
+            std.sys.Stdio.eprintln("Initial source exceeds size limit")
+            return 2
+        }
+        if (try std.bytes.to_str(input.view_of())).ok() is .Some(initial) {
+            text = move initial
+        } else {
+            std.sys.Stdio.eprintln("Initial source must be UTF-8")
+            return 2
+        }
+    }
+    let doc = document(move text,opts)
+    let revision: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    write_version(doc,path,revision,full,mut out)?
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            if line.len() == 0 { break }
+            chunk.push_byte('\n')
+        }
+        let start: u64 = 0
+        for i in 0..chunk.len() {
+            if chunk.view_of()[i] != '\n' { continue }
+            line.push_bytes(chunk.view_of()[start..i])
+            if line.len() > MAX_SOURCE {
+                std.sys.Stdio.eprintln("Edit record exceeds size limit")
+                return 2
+            }
+            revision += 1
+            if decode_edit(line.view_of()) is .Some(change) {
+                doc = replace_range(move doc,change.start,change.end,change.text)
+                if doc.last_update().kind == .InvalidRange {
+                    std.sys.Stdio.eprintln("Invalid byte range or result size at edit ${revision}")
+                    return 2
+                }
+            } else {
+                std.sys.Stdio.eprintln("Invalid JSON edit ${revision}. Expected start, end and text")
+                return 2
+            }
+            write_version(doc,path,revision,full,mut out)?
+            line.clear()
+            start = i+1
+        }
+        if n == 0 { break }
+        line.push_bytes(chunk.view_of()[start..chunk.len()])
+        if line.len() > MAX_SOURCE {
+            std.sys.Stdio.eprintln("Edit record exceeds size limit")
+            return 2
+        }
+    }
+    if doc.tree().ok() { 0 } else { 1 }
+}

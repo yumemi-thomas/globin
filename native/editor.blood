@@ -1,0 +1,77 @@
+namespace globin
+
+// Keep ownership inside one synchronous native entry point. The host
+// supplies the next change while the current document is still live.
+// Only the pending UTF-8 buffer crosses back into the runtime.
+priv extern service Editor {
+    @indirect priv fn next(fp: u64, context: u64, revision: u64, source: [u8],
+        nodes: [Node], comments: [Comment], errors: [Diagnostic],
+        detail: [u32], mut reply: [u64]) -> u32
+    @indirect priv fn transfer(fp: u64, context: u64, mut bytes: [u8]) -> u32
+}
+
+priv fn update_code(x: UpdateKind) -> u32 {
+    match x {
+        .Initial => 0
+        .Splice => 1
+        .Same => 2
+        .Small => 3
+        .InvalidRange => 4
+        .PriorErrors => 5
+        .Heap => 6
+        .Context => 7
+        .Budget => 8
+        .Resync => 9
+        .Diagnostics => 10
+    }
+}
+
+priv fn next_edit(d: Document, callback: u64, token: u64, revision: u64, mut reply: [u64]) -> u32 needs { Editor } {
+    let v = d.last_update()
+    let stopped: u32 = if d.tree().stopped { 1 } else { 0 }
+    let heap: u32 = if d.tree().heap { 1 } else { 0 }
+    let detail: [u32;9] = [d.tree().statements,stopped,heap,update_code(v.kind),
+        v.start,v.end,v.removed,v.inserted,v.repaired]
+    Editor.next(callback,token,revision,d.text(),d.tree().nodes.view_of(),
+        d.tree().comments.view_of(),d.tree().diagnostics.view_of(),detail,mut reply)
+}
+
+@export("globin_editor_raw")
+pub fn c_editor(initial: [u8], flags: u32, callback: u64, transfer: u64, token: u64) -> u32 {
+    if initial.len() > MAX_SOURCE || callback == 0 || transfer == 0 { return INVALID }
+    let .Some(options) = abi_options(flags) else { return INVALID }
+    let .Some(src) = (try std.bytes.to_str(initial)).ok() else { return INVALID }
+    let d = document(move src,options)
+    let i: u64 = 0
+    while true {
+        let reply: [u64;4] = [0;4]
+        let action = provide { std.Unsafe } {
+            provide { Editor } { next_edit(d,callback,token,i,mut reply) }
+        }
+        if action == 0 { return DONE }
+        if action == 4 { return 4 }
+        let size = reply[0]
+        if action > 3 || size > MAX_SOURCE || reply[1] > 0xffffffff ||
+            reply[2] > 0xffffffff || reply[3] > 0xffffffff { return INVALID }
+        let buf = std.bytes.Bytes.zeroed(size)
+        if size != 0 {
+            let copied = provide { std.Unsafe } {
+                provide { Editor } {
+                    Editor.transfer(transfer,token,mut buf.slice_mut(0,size))
+                }
+            }
+            if copied == 0 { return INVALID }
+        }
+        let .Some(next) = (try std.bytes.Bytes.into_str(move buf)).ok() else { return INVALID }
+        if action == 1 {
+            d = replace_range(move d,reply[1].to_u32(),reply[2].to_u32(),next)
+            if d.last_update().kind == .InvalidRange { return INVALID }
+        } else if action == 2 {
+            d = reparse(move d,move next)
+        } else {
+            d = apply_edit(move d,move next,Edit {start:reply[1].to_u32(),before:reply[2].to_u32(),after:reply[3].to_u32()})
+        }
+        i += 1
+    }
+    DONE
+}

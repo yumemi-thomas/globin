@@ -1,0 +1,125 @@
+namespace globin
+
+// The direct parser has a small, fixed native-stack budget, independent of the
+// public limit. On exhaustion use heap-backed continuations. One additional
+// heap pass is possible for role discovery in highly ambiguous input.
+priv const DIRECT_DEPTH: u32 = 144
+priv const MAX_DEPTH: u32 = 65536
+priv const MAX_ACTIVATIONS: u64 = 262144
+priv const NON_ARROW: u8 = 1
+priv const NON_TYPE_ARGS: u8 = 2
+
+@cold
+priv fn restart(mut p: Parser) {
+    if p.out.stopped { return }
+    p.restart = true
+    stop(mut p)
+}
+@inline(always)
+priv fn target_depth(mut p: Parser, depth: u32) -> bool {
+    if depth < DIRECT_DEPTH { return true }
+    restart(mut p)
+    false
+}
+@inline(always)
+priv fn heap_target_depth(mut p: Parser, depth: u32) -> bool {
+    if depth < MAX_DEPTH { return true }
+    error_at(mut p,D_DEPTH)
+    false
+}
+@inline(always)
+priv fn heap_enter(mut p: Parser) -> bool {
+    if p.depth >= p.options.max_depth || p.depth >= MAX_DEPTH {
+        error_at(mut p,D_DEPTH)
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+// A negative lookahead index. Record only fully paired, lexically unambiguous
+// runs. Uncertain delimiters end a run, never produce a positive grammar decision.
+@overflow(wrap)
+priv fn pair_index(mut p: Parser) {
+    if p.src.len() > 33554432 { return }
+    p.negative = Vec.filled<u8>(p.src.len()+1,0)
+    let stack: Vec<u32> = []
+    for i in 0..p.src.len() {
+        let c = p.src[i]
+        if c == '(' {
+            if stack.len() >= MAX_ACTIVATIONS { stack.clear() }
+            stack.push(i.to_u32())
+        } else if c == ')' && !stack.is_empty() {
+            let begin = stack.pop() ?? 0
+            let j = i+1
+            while j < p.src.len() && (p.src[j] == ' ' || p.src[j] == '\t') { j += 1 }
+            let after = ch(p.src,j)
+            if j == p.src.len() || (after >= 33 && after < 127 && after != '=' &&
+                after != '/' && (!p.ts || after != ':')) {
+                p.negative[begin.to_u64()] |= NON_ARROW
+            }
+        } else if c == '"' || c == '\'' || c == '/' || c == '\\' || c == 96 ||
+            (p.jsx && c == '<') || (!p.module && (c == '<' || c == '>')) {
+            stack.clear()
+        }
+    }
+}
+
+@inline(always)
+priv fn memo_negative(p: Parser, at: u64, bit: u8) -> bool {
+    at < p.negative.len() && (p.negative[at] & bit) != 0
+}
+@inline(always)
+priv fn reject_args(mut p: Parser, at: u64) {
+    if at < p.negative.len() { p.negative[at] |= NON_TYPE_ARGS }
+}
+
+priv const NON_RETURN: u8 = 4
+// The rightmost candidate failed to leave a conditional separator. Preserve
+// this fact across retries of enclosing conditionals. Non-conditional arrows
+// ignore these entries.
+priv fn reject_return(mut p: Parser, at: u64) {
+    if p.negative.is_empty() && p.src.len() <= 33554432 {
+        p.negative = Vec.filled<u8>(p.src.len()+1,0)
+    }
+    if at < p.negative.len() { p.negative[at] |= NON_RETURN }
+}
+priv fn possible_return(mut p: Parser, consequent: bool) -> bool {
+    if p.at.to_u64() == p.colon_stop { return false }
+    if !consequent { return true }
+    !memo_negative(p,p.at.to_u64(),NON_RETURN)
+}
+
+// A nested "(id) : id => body" is also a group, a separator and an
+// unparenthesized arrow with the same body. When it has no following
+// separator, its interpretation is known. Let ancestor transactions record
+// their own decisions before replaying the outer expression once. The
+// temporary error node is only a boundary in the speculative tree.
+priv fn defer_return(p: Parser, first: u64, at: u64) -> bool {
+    if at >= p.negative.len() || next_id(p) <= first+7 { return false }
+    let arrow = last(p)
+    if arrow.tag != N_ARROW || arrow.first.to_u64() != first { return false }
+    let nodes = p.out.nodes.view_of()
+    nodes[first].tag == N_BINDING && nodes[first+1].tag == N_PARAMETER &&
+        nodes[first+2].tag == N_PARAMETERS && nodes[first+3].tag == N_TYPENAME &&
+        nodes[first+4].tag == N_TYPEREFERENCE && nodes[first+5].tag == N_TYPEANNOTATION &&
+        nodes[first+5].start.to_u64() == at && nodes[next_id(p)-2].first.to_u64() == first+6
+}
+
+// This advisory bit only selects which full grammar to try first. It
+// cannot certify an arrow, skip a production or change an error limit.
+priv const PREFER_PARAMS: u8 = 8
+
+// An error below a closed non-arrow list should be reported once instead
+// of multiplying failed parameter probes at every enclosing delimiter.
+priv fn recovered_group(p: Parser) -> bool {
+    p.k != ':' || (p.prev > 0 && ch(p.src,p.prev.to_u64()-1) == ')')
+}
+
+@cold
+priv fn repair_close_brace(mut p: Parser) {
+    if p.ordinary_first && ch(p.src,p.end.to_u64()) == '}' {
+        error_at(mut p,D_UNEXPECTED)
+        bump(mut p)
+    }
+}

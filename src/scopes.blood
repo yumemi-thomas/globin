@@ -1,0 +1,142 @@
+namespace globin
+
+priv const DECL_TS_CLASS: u32 = 64
+priv const DECL_TS_ALIAS: u32 = 128
+priv const DECL_TS_INTERFACE: u32 = 256
+priv const DECL_TS_ENUM: u32 = 512
+priv const DECL_TS_CONST_ENUM: u32 = 1024
+priv const DECL_TS_NAMESPACE: u32 = 2048
+priv const DECL_TS_IMPLEM: u32 = 4096
+priv const DECL_TS_OVERLOAD: u32 = 8192
+priv const DECL_TS_IMPORT: u32 = 16384
+priv const DECL_AMBIENT_CLASS: u32 = 32768
+priv const DECL_TYPE_PARAM: u32 = 65536
+
+// Names occupying type space can coexist with independent values. Record
+// each declaration kind so that a third declaration must merge with *both*.
+priv fn ts_conflict(kind: u32, prior: u32) -> bool {
+    let types = DECL_TYPE_PARAM | DECL_AMBIENT_CLASS | DECL_TS_ALIAS | DECL_TS_INTERFACE | DECL_TS_CLASS | DECL_TS_ENUM | DECL_TS_CONST_ENUM
+    let values = DECL_AMBIENT_CLASS | DECL_VAR | DECL_LEX | DECL_ARG | DECL_LOOSE_ARG | DECL_CATCH | DECL_BLOCK_FN |
+        DECL_TS_CLASS | DECL_TS_ENUM | DECL_TS_CONST_ENUM | DECL_TS_IMPLEM | DECL_TS_OVERLOAD
+    let blocked = match kind {
+        DECL_AMBIENT_CLASS => (types | values) & ~(DECL_TS_INTERFACE | DECL_TS_OVERLOAD | DECL_TS_IMPLEM)
+        DECL_TS_CLASS => (types | values) & ~DECL_TS_INTERFACE
+        DECL_TS_INTERFACE => types & ~(DECL_TS_INTERFACE | DECL_TS_CLASS | DECL_AMBIENT_CLASS)
+        DECL_TS_ALIAS => types
+        DECL_TS_ENUM => (types | values) & ~kind
+        DECL_TS_CONST_ENUM => (types | values | DECL_TS_NAMESPACE) & ~kind
+        DECL_TYPE_PARAM => types
+        DECL_TS_NAMESPACE => DECL_VAR | DECL_LEX | DECL_ARG | DECL_CATCH | DECL_TS_CONST_ENUM
+        DECL_TS_IMPLEM => values & ~(DECL_TS_OVERLOAD | DECL_AMBIENT_CLASS)
+        DECL_TS_OVERLOAD => values & ~(DECL_TS_IMPLEM | DECL_TS_OVERLOAD | DECL_AMBIENT_CLASS)
+        DECL_TS_IMPORT => DECL_TS_IMPORT
+        DECL_ARG | DECL_CATCH => values & ~DECL_VAR
+        DECL_LOOSE_ARG => values & ~(DECL_VAR | DECL_LOOSE_ARG)
+        DECL_VAR => (values & ~(DECL_VAR | DECL_ARG | DECL_LOOSE_ARG | DECL_CATCH)) | DECL_TS_NAMESPACE
+        DECL_LEX => values | DECL_TS_NAMESPACE
+        _ => values
+    }
+    (prior & blocked) != 0
+}
+// Enum and namespace syntax is more permissive than emitted JS bindings.
+// Check each dotted segment, including inner names parsed as IdentifierName.
+// A const-enum-only namespace occupies value space but does not need a JS
+// binding with standard tsc erasure. Ambient names emit no code at all.
+priv fn runtime_names(mut p: Parser, i: u32, n: Node, id: u32, strict: bool) {
+    let live = !n.has(F_TYPEONLY | F_CONSTONLY)
+    let j = id
+    let end = if n.kind() == N_NAMESPACE { p.out.nodes[i.to_u64()-1].first } else { id+1 }
+    while j < end && !p.out.stopped {
+        let name = p.out.nodes[j.to_u64()]
+        if j != id && name.kind() != N_NAME { break }
+        let k = if name.has(F_ESCAPED) { cooked_word(name.raw(p.src)) }
+            else { keyword(p.src,name.start.to_u64(),name.end.to_u64()) }
+        if strict && (strict_reserved(k) || (live && (k == T_EVAL || k == T_ARGUMENTS))) {
+            scoped_error(mut p,D_STRICT,name)
+        } else if live && (!identifier(k) || (p.module && k == T_AWAIT)) { scoped_error(mut p,D_IDENTIFIER,name) }
+        if n.kind() != N_NAMESPACE { break }
+        j += 1
+    }
+}
+
+priv fn check_ts_binding(mut p: Parser, mut c: Scopes, i: u32, n: Node) {
+    let id = item_kind(p.out,i,N_BINDING)
+    if id == NO_OWNER { return }
+    if (n.kind() == N_NAMESPACE || n.kind() == N_ENUM) && !n.has(F_DECLARE) && !frame(c).ambient {
+        runtime_names(mut p,i,n,id,frame(c).strict)
+    }
+    if n.kind() == N_NAMESPACE && n.has(F_TYPEONLY) { return }
+    let kind = match n.kind() {
+        N_INTERFACE => DECL_TS_INTERFACE
+        N_TYPEALIAS => DECL_TS_ALIAS
+        N_ENUM => if n.has(F_PREFIX) { DECL_TS_CONST_ENUM } else { DECL_TS_ENUM }
+        N_IMPORTEQUALS => DECL_TS_IMPORT
+        _ => DECL_TS_NAMESPACE
+    }
+    register(mut p,mut c,p.out.nodes[id.to_u64()],kind,false)
+}
+
+@derive(Copy)
+priv struct Barrier { key: u64, name: Node }
+
+// Var declarations cross block scopes. Remember just the last declaration
+// visited in each function+name slot, then test block intervals at scope exit.
+// This bounds storage by declarations even for a very deep block with many vars.
+priv fn open_scope(mut c: Scopes, f: Frame) {
+    let active = f
+    active.var_scope = if f.boundary || c.stack.is_empty() { f.id } else { frame(c).var_scope }
+    if !c.stack.is_empty() && frame(c).ambient { active.ambient = true }
+    active.barrier_start = c.barriers.len()
+    active.private_start = c.private_names.len()
+    c.stack.push(active)
+}
+priv fn close_scope(mut p: Parser, mut c: Scopes) {
+    let f = frame(c)
+    let n = p.out.nodes[f.id.to_u64()]
+    while c.barriers.len() > f.barrier_start {
+        let v = c.barriers[c.barriers.len()-1]
+        c.barriers.truncate(c.barriers.len()-1)
+        if c.hoisted.lookup(v.key) is .Some(pos) {
+            if n.start <= pos && pos < n.end { scoped_error(mut p,D_DUPLICATE,v.name) }
+        }
+    }
+    while c.private_names.len() > f.private_start {
+        let name = c.private_names.pop() ?? 0
+        let old: u32 = c.live_private.lookup(name) ?? 1
+        c.live_private.insert(name,old-1)
+    }
+    c.stack.truncate(c.stack.len()-1)
+}
+priv fn parameter_binding(t: Tree, id: u32) -> u32 {
+    let j = id
+    let first = t.nodes[id.to_u64()].first
+    let found = NO_OWNER
+    while j > first {
+        j -= 1
+        let n = t.nodes[j.to_u64()]
+        let k = n.kind()
+        if k == N_BINDING || k == N_REST || k == N_ARRAYPATTERN || k == N_OBJECTPATTERN { found = j }
+        j = n.first
+    }
+    found
+}
+
+// Compute instantiation state bottom up. A declaration inside a nonambient
+// namespace can instantiate the outer namespace even when the member is
+// itself ambient. An unexported import alias alone does not create a value.
+priv fn namespace_state(t: Tree, id: u32) -> u32 {
+    let block = t.nodes[id.to_u64()]
+    let j = id
+    let state = F_TYPEONLY
+    while j > block.first {
+        j -= 1
+        let child = t.nodes[j.to_u64()]
+        let item = if child.kind() == N_EXPORT && j > child.first { t.nodes[j.to_u64()-1] } else { child }
+        let k = item.kind()
+        if (k == N_ENUM || k == N_NAMESPACE) && item.has(F_CONSTONLY) { state = F_CONSTONLY }
+        else if !item.has(F_TYPEONLY) && k != N_INTERFACE && k != N_TYPEALIAS && k != N_EXPORTLIST &&
+            child.kind() != N_IMPORTEQUALS && child.kind() != N_IMPORT { return 0 }
+        j = child.first
+    }
+    state
+}

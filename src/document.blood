@@ -1,0 +1,110 @@
+namespace globin
+
+/// A single version of an editable syntax tree. The text, settings, and
+/// private restart state travel together. Editing invalidates node IDs.
+pub struct Document {
+    source: str
+    settings: Options
+    session: Session
+}
+
+pub fn document(move text: str, options: Options) -> Document {
+    let session = full_session(text,options,Policy {},Session {},.Initial)
+    Document {source:move text,settings:options,session:move session}
+}
+pub fn Document.tree(d: Document) -> view Tree { d.session.tree }
+pub fn Document.text(d: Document) -> view str { d.source }
+pub fn Document.options(d: Document) -> Options { d.settings }
+pub fn Document.last_update(d: Document) -> Update { d.session.update }
+
+priv fn verify_edit(a: [u8], b: [u8], e: Edit) -> bool {
+    let start = e.start.to_u64()
+    edit_length(b,a.len(),e) && a[0..start].eq(b[0..start]) &&
+        a[e.before.to_u64()..a.len()].eq(b[e.after.to_u64()..b.len()])
+}
+
+@overflow(wrap)
+priv fn difference(a: [u8], b: [u8]) -> Edit {
+    let first = std.bytes.utf8_safe_prefix_len(a,std.bytes.common_prefix_len(a,b))
+    let x = a.len()
+    let y = b.len()
+    // The equality comparison lowers to the platform's bulk byte routine.
+    // Descend through coarse and fine chunks before finding the exact byte.
+    while x >= first+4096 && y >= first+4096 && a[x-4096..x].eq(b[y-4096..y]) {
+        x -= 4096
+        y -= 4096
+    }
+    while x >= first+128 && y >= first+128 && a[x-128..x].eq(b[y-128..y]) {
+        x -= 128
+        y -= 128
+    }
+    while x >= first+8 && y >= first+8 {
+        let mask = std.bytes.load_u64_le(a,x-8) ^ std.bytes.load_u64_le(b,y-8)
+        if mask != 0 {
+            let skip = mask.leading_zeros() >> 3
+            x -= skip
+            y -= skip
+            break
+        }
+        x -= 8
+        y -= 8
+    }
+    while x > first && y > first && a[x-1] == b[y-1] {
+        x -= 1
+        y -= 1
+    }
+    while y < b.len() && (b[y] & 192) == 128 {
+        y += 1
+        x += 1
+    }
+    Edit {start:first.to_u32(),before:x.to_u32(),after:y.to_u32()}
+}
+
+/// Supply the whole next source with a byte range. If the range is stale or
+/// splits a scalar, it is ignored and the new text is parsed from scratch.
+pub fn apply_edit(move d: Document, move next: str, e: Edit) -> Document {
+    let opts = d.settings
+    let session = if verify_edit(d.source,next,e) {
+        update_session(next,opts,Policy {},move d.session,e)
+    } else { full_session(next,opts,Policy {},move d.session,.InvalidRange) }
+    Document {source:move next,settings:opts,session:move session}
+}
+
+/// Supply the next source without an edit description. Finds one covering
+/// change by matching the common prefix and suffix at UTF-8 boundaries.
+pub fn reparse(move d: Document, move next: str) -> Document {
+    let opts = d.settings
+    let session = if d.source.len() > MAX_SOURCE || next.len() > MAX_SOURCE {
+        full_session(next,opts,Policy {},move d.session,.Budget)
+    } else {
+        let e = difference(d.source,next)
+        update_session(next,opts,Policy {},move d.session,e)
+    }
+    Document {source:move next,settings:opts,session:move session}
+}
+
+priv fn changed_text(current: str, from: u64, until: u64, replacement: str) -> str {
+    let next = current[0..from].clone()
+    next.push(replacement)
+    next.push(current[until..current.len()])
+    next
+}
+
+/// Apply a replacement without constructing the full next text at the call
+/// site. An invalid range leaves the source and tree unchanged, and reports
+/// InvalidRange. Byte offsets must fall on UTF-8 scalar boundaries.
+pub fn replace_range(move d: Document, from: u32, until: u32, replacement: str) -> Document {
+    let a = from.to_u64()
+    let b = until.to_u64()
+    let size = d.source.len()
+    if a > b || b > size || size-(b-a)+replacement.len() > MAX_SOURCE ||
+        (a < size && (ch(d.source,a) & 192) == 128) || (b < size && (ch(d.source,b) & 192) == 128) {
+        d.session.update = Update {kind:.InvalidRange}
+        return d
+    }
+    let next = changed_text(d.source,a,b,replacement)
+    let e = Edit {start:from,before:until,after:(a+replacement.len()).to_u32()}
+    let opts = d.settings
+    let session = update_session(next,opts,Policy {},move d.session,e)
+    Document {source:move next,settings:opts,session:move session}
+}

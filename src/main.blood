@@ -1,0 +1,223 @@
+namespace globin
+
+priv fn infer_lang(path: str) -> Language {
+    if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") { return .Dts }
+    if path.ends_with(".tsx") { return .Tsx }
+    if path.ends_with(".jsx") { return .Jsx }
+    if path.ends_with(".ts") || path.ends_with(".cts") || path.ends_with(".mts") { return .Ts }
+    .Js
+}
+priv fn lang_arg(x: str) -> Option<Language> {
+    if x == "js" { return .Some(.Js) }
+    if x == "ts" { return .Some(.Ts) }
+    if x == "jsx" { return .Some(.Jsx) }
+    if x == "tsx" { return .Some(.Tsx) }
+    if x == "dts" { return .Some(.Dts) }
+    .None
+}
+
+// Encode lone JS surrogates as JSON escapes. Never put WTF-8 bytes into a Blood str.
+priv fn quote_value(mut out: std.bytes.Bytes, value: [u8]) {
+    if value.is_valid_utf8() { std.json.push_str_bytes(mut out,value); return }
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value[i]
+        if b == 0xed && ch(value,i+1) >= 0xa0 {
+            out.push_str("\\u")
+            out.push_hex(scalar(value,i).to_u64(),4,.Lower)
+            i += 3
+        } else {
+            if b == '"' || b == '\\' || b < 32 { std.json.push_escape_byte(mut out,b) }
+            else { out.push_byte(b) }
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+priv fn write_node(mut out: std.bytes.Bytes, n: Node, s: [u8], mut buf: std.bytes.Bytes) {
+    let k = n.kind()
+    out.push_str("{\"kind\":")
+    std.json.push_str(mut out,kind_name(k))
+    out.push_str(",\"start\":")
+    out.push_u64(n.start.to_u64())
+    out.push_str(",\"end\":")
+    out.push_u64(n.end.to_u64())
+    out.push_str(",\"first\":")
+    out.push_u64(n.first.to_u64())
+    out.push_str(",\"tag\":")
+    out.push_u64(n.tag.to_u64())
+    if n.op() != 0 && k != N_REGEXP {
+        out.push_str(",\"op\":")
+        std.json.push_str(mut out,operator_name(n.op()))
+    }
+    if text_kind(k) {
+        out.push_str(",\"value\":")
+        if n.decode_into(s,mut buf) { quote_value(mut out,buf.view_of()) }
+        else { out.push_str("null") }
+    } else if k == N_NUMBER {
+        if n.number(s) is .Some(x) {
+            out.push_str(",\"bits\":\"")
+            out.push_hex(x.to_bits(),16,.Lower)
+            out.push_str("\",\"value\":")
+            if x.is_finite() {
+                let v = ""
+                std.text.push_f64_shortest(mut v,x)
+                out.push_str(v)
+            } else { out.push_str("null") }
+        }
+    } else if k == N_BOOLEAN { out.push_str(if n.op() == T_TRUE { ",\"value\":true" } else { ",\"value\":false" }) }
+    else if k == N_NULL { out.push_str(",\"value\":null") }
+    else if k == N_REGEXP && !n.has(F_INVALID) {
+        out.push_str(",\"pattern\":")
+        let pattern = n.regexp_pattern(s)
+        std.json.push_str_bytes(mut out,pattern)
+        out.push_str(",\"flags\":")
+        let raw = n.raw(s)
+        std.json.push_str_bytes(mut out,raw[pattern.len()+2..raw.len()])
+    }
+    out.push_byte('}')
+}
+
+/// Emit one non-recursive JSON record. Every node's array position is its ID.
+pub fn json_into(t: Tree, s: [u8], path: str, full: bool, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out,path)
+    out.push_str(",\"bytes\":")
+    out.push_u64(s.len())
+    out.push_str(",\"statements\":")
+    out.push_u64(t.statements.to_u64())
+    out.push_str(",\"nodeCount\":")
+    out.push_u64(t.nodes.len())
+    out.push_str(",\"commentCount\":")
+    out.push_u64(t.comments.len())
+    out.push_str(",\"heap\":")
+    out.push_str(if t.heap { "true" } else { "false" })
+    out.push_str(",\"stopped\":")
+    out.push_str(if t.stopped { "true" } else { "false" })
+    out.push_str(",\"diagnostics\":[")
+    let index = if t.diagnostics.is_empty() || t.diagnostics[0].code == D_UTF8 { SourceIndex {} } else { positions(s) }
+    for i in 0..t.diagnostics.len() {
+        if i != 0 { out.push_byte(',') }
+        let d = t.diagnostics[i]
+        out.push_str("{\"start\":")
+        out.push_u64(d.start.to_u64())
+        out.push_str(",\"end\":")
+        out.push_u64(d.end.to_u64())
+        if position_at(index,s,d.start) is .Some(start) {
+            out.push_str(",\"line\":")
+            out.push_u64(start.line.to_u64())
+            out.push_str(",\"column\":")
+            out.push_u64(start.column.to_u64())
+        }
+        if position_at(index,s,d.end) is .Some(end) {
+            out.push_str(",\"endLine\":")
+            out.push_u64(end.line.to_u64())
+            out.push_str(",\"endColumn\":")
+            out.push_u64(end.column.to_u64())
+        }
+        out.push_str(",\"code\":")
+        out.push_u64(d.code.to_u64())
+        out.push_str(",\"message\":")
+        std.json.push_str(mut out,message(d.code))
+        if d.expected != 0 {
+            out.push_str(",\"expected\":")
+            std.json.push_str(mut out,operator_name(d.expected))
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if full {
+        out.push_str(",\"comments\":[")
+        for i in 0..t.comments.len() {
+            if i != 0 { out.push_byte(',') }
+            let c = t.comments[i]
+            out.push_str("{\"start\":")
+            out.push_u64(c.start.to_u64())
+            out.push_str(",\"end\":")
+            out.push_u64(c.end.to_u64())
+            out.push_str(",\"kind\":")
+            std.json.push_str(mut out,if c.kind == C_LINE { "Line" } else if c.kind == C_BLOCK { "Block" } else { "Hashbang" })
+            if c.owner != NO_OWNER { out.push_str(",\"owner\":"); out.push_u64(c.owner.to_u64()) }
+            out.push_str(",\"raw\":")
+            std.json.push_str_bytes(mut out,s[c.start.to_u64()..c.end.to_u64()])
+            out.push_byte('}')
+        }
+        out.push_str("],\"nodes\":[")
+        let buf = std.bytes.Bytes.new()
+        for i in 0..t.nodes.len() {
+            if i != 0 { out.push_byte(',') }
+            write_node(mut out,t.nodes[i],s,mut buf)
+        }
+        out.push_byte(']')
+    }
+    out.push_str("}\n")
+}
+priv fn path_options(path: str, lang: Option<Language>, goal: Option<Goal>, attach: bool, check: bool) -> Options {
+    let mode: Goal = if path.ends_with(".cjs") || path.ends_with(".cts") { .CommonJs } else { .Module }
+    Options {language:lang ?? infer_lang(path),goal:goal ?? mode,attach,check}
+}
+
+priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let lang: Option<Language> = .None
+    let goal: Option<Goal> = .None
+    let full = false
+    let edits = false
+    let attach = false
+    let check = false
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    let options = true
+    while i < args.len() {
+        let x = args[i]
+        i += 1
+        if options && x == "--" { options = false; continue }
+        if !options || x == "-" || !x.starts_with("-") { paths.push(x.clone()); continue }
+        if x == "--json" { full = true }
+        else if x == "--edits" { edits = true }
+        else if x == "--check" { check = true }
+        else if x == "--attach" { attach = true }
+        else if x == "--script" { goal = .Some(.Script) }
+        else if x == "--module" { goal = .Some(.Module) }
+        else if x == "--commonjs" { goal = .Some(.CommonJs) }
+        else if x == "--lang" && i < args.len() {
+            lang = lang_arg(args[i])
+            if lang.is_none() { std.sys.Stdio.eprintln("Expected js, ts, jsx, tsx or dts"); return 2 }
+            i += 1
+        } else if x == "--help" || x == "-h" {
+            std.sys.Stdio.write_out("globin [--json] [--edits] [--attach] [--check] [--lang js|ts|jsx|tsx|dts] [--module|--script|--commonjs] [--] [FILE ...]\nRead stdin with - or no files. Emit one JSON summary per source, or the full tree with --json.\nWith --edits, start from one file or empty input. Read one JSON replacement with start, end and text per stdin line. Offsets count UTF-8 bytes.\n")?
+            return 0
+        } else { std.sys.Stdio.eprintln("Unrecognized or incomplete option. Try --help"); return 2 }
+    }
+    if paths.is_empty() { paths.push("-") }
+    if edits {
+        if paths.len() > 1 { std.sys.Stdio.eprintln("Use --edits with at most one file"); return 2 }
+        let path = paths[0]
+        let opts = path_options(path,lang,goal,attach,check)
+        return edit_stream(path,opts,full)?
+    }
+    let code: u8 = 0
+    let t = Tree {}
+    let buf = std.bytes.Bytes.new()
+    for path in paths {
+        let opts = path_options(path,lang,goal,attach,check)
+        let s = if path == "-" {
+            let input = std.sys.Stdio.read_all_bytes(268435456)?
+            std.bytes.Bytes.into_vec(move input)
+        } else { std.sys.Fs.read(path)? }
+        t = parse_bytes(s.view_of(),opts,move t)
+        if !t.ok() { code = 1 }
+        json_into(t,s.view_of(),path,full,mut buf)
+        std.sys.Stdio.write_out(buf.view_of())?
+    }
+    code
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { cli()? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("File or stream error"); 2 }
+        }
+    }
+}

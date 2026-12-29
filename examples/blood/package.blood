@@ -1,0 +1,4 @@
+Package {
+    name: "client"
+    deps: [Dep { name: "globin" }]
+}

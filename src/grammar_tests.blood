@@ -1,0 +1,308 @@
+namespace globin
+
+test "comparisons, instantiations and class heritage" {
+    let opt = Options {language:.Ts, check:true}
+    let text = "a?.b<c>{...props}; A<T>++x; a<b>!x; a<b>=c;"
+    let t = parse(text,opt)
+    assert t.ok() && t.statements == 4
+    let count: u32 = 0
+    for n in t.nodes {
+        if n.kind() == N_BINARY { count += 1 }
+        assert n.kind() != N_TYPEARGUMENTS
+    }
+    assert count == 8
+    let ok: Vec<str> = ["class C extends new Base<T> {}", "class C extends Base<T> {}",
+        "class C extends F()<T> implements I<T> {}", "a<T>\n{}", "a<T>?.(x); a<T>?.[x];",
+        "function f(asserts: unknown): asserts is string { return true; }",
+        "function g(x): asserts x is T {}", "type Q = (x:any) => x is X;",
+        "function f(x): x is (() => y is T) {}", "type T = {f(x): x is X};"]
+    for s in ok { assert parse(s,opt).ok() }
+    let no: Vec<str> = ["x<T>?.p", "a<b>>=c", "a?.b<c>`hi`", "type T = x is X;",
+        "function f(x): x is T is U {}", "function f(x): (x is X) {}",
+        "type T = Foo<x is X>;", "type T = (x: y is A) => void;"]
+    for s in no { assert !parse(s,opt).ok() }
+}
+
+test "declarations, export names and decorated parameters" {
+    let opt = Options {language:.Ts, check:true}
+    let no: Vec<str> = ["namespace N", "declare namespace N;", "declare module A.B;", "declare global",
+        "declare namespace 'M' {}", "module 'M' {}", "declare module 'M' { x; }", "declare module 'M' with { type:'x' };",
+        "interface X extends A, {}", "class X implements A, {}", "class X {a!(): void;}",
+        "export {yield}", "export {public as p}", "export {await}", "export type {type Foo} from 'x'",
+        "@dec export default x", "@dec export default function f() {}", "@d export const v=1;",
+        "function f(@d x:T){}", "let foo = (@d x:T) => x;", "class C{m(@d x:T):void;}",
+        "type X<T=string,U> = T|U;", "function f(x?:T,y:T){}", "type F=(...items: T[],) => U;",
+        "class C{constructor(this:C){}}", "class C{get x(this:C) {return 1}}"]
+    for s in no {
+        let t = parse(s,opt)
+        if t.ok() { dbg(s.clone()) }
+        assert !t.ok() && !t.stopped
+    }
+    let ok: Vec<str> = ["declare module 'M';","declare module '*.m' with { type: 'x' };",
+        "export {yield} from 'm';","export {public as p} from 'm';","export {await} from 'm';",
+        "@dec export default abstract class C {}", "class C{m(@d x:T){}}", "function f(a?: T,b=0) {}",
+        "function f(a?:T,...b: U[]){}", "class C{ x!: T; y?():void; }"]
+    for s in ok { assert parse(s,opt).ok() }
+    assert parse("declare module 'M' with { type: 'x' };", Options {language:.Ts}).ok()
+    assert parse("class C {get x(this:T) {return 1} set x(this:T,v:T){}}", Options {language:.Ts}).ok()
+    assert !parse("@d export default class C {}",Options {goal:.Script}).ok()
+    assert !parse("{ @d export class C {} }",Options {}).ok()
+}
+
+test "rest targets and calls in scripts" {
+    let script = Options {goal:.Script, check:true}
+    assert parse("a({})=x; f(a)++; f()+=1;",script).ok()
+    assert !parse("[x,...f()]=a;",script).ok()
+    assert !parse("[x,...y=0]=a;",script).ok()
+    assert parse("[x,...[y,z]]=a;",script).ok()
+    assert !parse("a({})=x;",Options {check:true}).ok()
+}
+
+test "tsx self closing and generic argument trivia" {
+    let opt = Options {language:.Tsx,attach:true}
+    let text = "<><A /* ok */ <T> / /* end */ >< A / ></>"
+    let t = parse(text,opt)
+    assert t.ok() && t.comments.len() == 2
+    assert t.comments[0].start == 5 && t.comments[1].start == 20
+    assert !parse("new <C />",opt).ok()
+    assert parse("new (<C />)",opt).ok()
+    assert parse("<div><///\ndiv>",opt).ok()
+    assert !parse("<div>< /div>",opt).ok()
+}
+
+test "batch value dispatch, including the final bit and partial batches" {
+    let source = "class C { #x = 'x'; f(){return this.#x} } let g = <A s=\"x\">foo{42}{/xx/}{0x12n}</A>; let z = [a,b,c,d,e,1];"
+    let t = parse(source,Options {language:.Tsx})
+    assert t.ok() && t.nodes.len() > 32
+    let count = t.nodes.len().to_u32()
+    assert t.value_batch(0,33) is .None
+    assert t.value_batch(count,count+1) is .None
+    assert t.value_batch(1,0) is .None
+    for start in 0..t.nodes.len() {
+        let end = if start+32 > t.nodes.len() { t.nodes.len() } else { start+32 }
+        let batch = t.value_batch(start.to_u32(),end.to_u32()) ?? ValueBatch {}
+        let a = batch.text_mask()
+        let b = batch.other_mask()
+        assert (a & b) == 0
+        for i in start..end {
+            let mask = 1u64 << (end-i-1)
+            let n = t.nodes[i]
+            let k = n.kind()
+            let has_value = text_kind(k) || k == N_NUMBER || k == N_REGEXP
+            assert (((a | b) & mask) != 0) == has_value
+            if (a & mask) != 0 { assert n.raw(source).eq(n.content(source)) }
+        }
+    }
+}
+
+test "keyword lookup checks the whole word at every length" {
+    for k in T_KEYWORD.to_u64()..(T_DEFER+1).to_u64() {
+        let word = operator_name(k.to_u32())
+        let wide = std.bytes.Bytes.new()
+        wide.push_str(word)
+        wide.push_str("more_padding")
+        for i in 0..wide.len()+1 {
+            let bytes = wide.view_of()
+            assert keyword(bytes,0,i) == keyword_tail(bytes,0,i)
+            assert keyword(bytes[0..i],0,i) == keyword_tail(bytes,0,i)
+        }
+        assert keyword(wide.view_of(),0,word.len()) == k.to_u32()
+    }
+}
+test "ambient declaration names and type-member parameters" {
+    let opt = Options {language:.Ts,check:true}
+    let good: Vec<str> = ["declare let await: number;", "declare function await(): void;",
+        "type A = { (await:number):void }", "interface B { f(await: {}):void }"]
+    let bad: Vec<str> = ["declare interface await {}", "declare type X<await> = number;",
+        "declare type await = number;", "function f(await: number) {}",
+        "type T = (await: number) => void;", "declare const let: string;"]
+    for s in good { assert parse(s,opt).ok() }
+    for s in bad { assert !parse(s,opt).ok() }
+}
+
+test "keyword slots recover the first byte for both following byte parities" {
+    for k in T_KEYWORD.to_u64()..(T_DEFER+1).to_u64() {
+        let word = operator_name(k.to_u32())
+        let spelling: [u8] = word
+        let bytes: [u8; 24] = [32;24]
+        for i in 0..spelling.len() { bytes[i+1] = spelling[i] }
+        for parity in 0..2 {
+            bytes[spelling.len()+1] = 32 + parity.to_u8()
+            for c in 1..256 {
+                bytes[1] = c.to_u8()
+                assert keyword(bytes[0..24],1,spelling.len()+1) == keyword_tail(bytes[0..24],1,spelling.len()+1)
+            }
+        }
+    }
+}
+
+test "JSX markup delimiters and cooked text on either side of a SIMD boundary" {
+    let characters: [u8] = "<>{}&\r"
+    let span: [u8;16] = [65;16]
+    assert jsx_text_prefix(span[0..16],0) == 16
+    for i in 0..16 {
+        for c in characters {
+            span[i] = c
+            assert jsx_text_prefix(span[0..16],0) == i
+        }
+        span[i] = 'A'
+    }
+    let source = "<X a='0123456789abcdef&amp;x'>0123456789abcde&amp;🚀\r\n界{x}</X>"
+    let tree = parse(source,Options {language:.Tsx})
+    assert tree.ok()
+    let tmp = std.bytes.Bytes.new()
+    let found: u32 = 0
+    for n in tree.nodes {
+        if n.kind() == N_JSXSTRING || n.kind() == N_JSXTEXT {
+            assert n.decode_into(source,mut tmp)
+            assert tmp.view_of().eq(if n.kind() == N_JSXSTRING { "0123456789abcdef&x" } else { "0123456789abcde&🚀\n界" })
+            found += 1
+        }
+    }
+    assert found == 2
+}
+
+test "JSX source line endings are distinct from entities and template chunks" {
+    let source = "<A x=\"\r\r\n&#13;&#xA;\">\r\r\n&#13;&#xA;&#xD83D;&#xDE80;{`\r\r\n`}</A>"
+    let tree = parse(source,Options {language:.Jsx})
+    assert tree.ok()
+    let seen: u32 = 0
+    for n in tree.nodes {
+        if n.kind() == N_JSXSTRING {
+            assert n.text(source) == .Some("\r\r\n\r\n")
+            seen |= 1
+        }
+        if n.kind() == N_JSXTEXT {
+            assert n.text(source) == .Some("\r\n\r\n🚀")
+            seen |= 2
+        }
+        if n.kind() == N_TEMPLATEPART {
+            assert n.text(source) == .Some("\n\n")
+            seen |= 4
+        }
+    }
+    assert seen == 7
+}
+
+test "constructor grouping looks past type arguments without consuming class argument lists" {
+    let options = Options {language:.Ts, check:true}
+    let t = parse("new A<T>\n[i](arg)",options)
+    assert t.ok()
+    let nodes = t.nodes.view_of()
+    assert nodes[nodes.len()-3].kind() == N_NEW
+    let seen: u32 = 0
+    for n in nodes {
+        if n.kind() == N_INSTANTIATION { assert n.start == 4 && n.end == 8; seen |= 1 }
+        if n.kind() == N_INDEX { assert n.start == 4 && n.end == 12; seen |= 2 }
+    }
+    assert seen == 3
+    let tests: Vec<str> = ["class C extends new A<T> {}", "class C extends new A<T> implements I {}",
+        "class C extends new A<T>\n{}", "class C extends new A<T>/*\n*/ {}"]
+    let j: u32 = 0
+    for s in tests {
+        let base = parse(s,options)
+        assert base.ok()
+        let found = false
+        for n in base.nodes {
+            if n.kind() == N_NEW {
+                assert n.raw(s).eq(if j < 2 { "new A" } else { "new A<T>" })
+                found = true
+            }
+        }
+        assert found
+        j += 1
+    }
+    assert !parse("new A<T>?.()",options).ok()
+    assert !parse("new A<T>.m()",options).ok()
+    assert !parse("f<T>.x",Options {language:.Ts}).ok()
+    assert parse("new A<T>()?.x",options).ok()
+    assert parse("new (A<T>).x",options).ok()
+}
+
+test "angle continuations, update targets and exponentiation after type-only suffixes" {
+    let options = Options {language:.Ts,check:true}
+    let good: Vec<str> = ["const a = fn<T> << b", "new A<B<C>> << 2", "f<X> <= y",
+        "++(<T>a)", "for (<T>a of xs);", "for (a as T of xs);", "<T>a++",
+        "(<T>x) ** y", "(-a as T) ** y", "x as T ** y", "a ** -b"]
+    for s in good { assert parse(s,options).ok() }
+    let tree = parse("f<T> << b",options)
+    let binary = tree.nodes[tree.nodes.len()-3]
+    assert binary.kind() == N_BINARY && binary.op() == T_LS
+    assert tree.nodes[tree.nodes.len()-5].kind() == N_INSTANTIATION
+    let bad: Vec<str> = ["a<T> >= b", "++<T>x", "--<T>f().member", "++<T>x in {}", "<T>x ** v",
+        "<T>x as T ** y", "await a satisfies X ** y",
+        "-a as X ** y", "!a satisfies A ** y", "void a as T as U ** y"]
+    for s in bad { assert !parse(s,options).ok() }
+}
+
+test "TS operator grouping through as and satisfies, shifts and ASI" {
+    let opts = Options {language:.Ts,check:true}
+    let bad: Vec<str> = ["a + b as T * c", "a >> b as any as T + c",
+        "x ** y satisfies A as B ** z", "x instanceof y as T >> z", "a + b as T /a/g"]
+    let good: Vec<str> = ["(a + b as T) * c", "(x + y) as T * z", "a + b as T + c",
+        "a * b as T + c", "a * b as T * c", "x as T ** y", "x ** (y as T) ** z",
+        "x as typeof f << y", "type S = typeof f< <T>()=>T>", "type S = F<<T>()=>T>"]
+    for s in bad { assert !parse(s,opts).ok() }
+    for s in good { assert parse(s,opts).ok() }
+    let t = parse("let a = x + y as T\n/a/g;",opts)
+    assert t.ok() && t.statements == 2
+    assert t.nodes[t.nodes.len()-3].kind() == N_REGEXP
+    assert parse("let a = x * y as T\n/a/g;",opts).statements == 1
+}
+
+test "private value properties inside type queries" {
+    let opts = Options {language:.Ts,check:true}
+    let source = "class C { #x = 1; y!: typeof this.#x; m(a: C): typeof a.#x {return 1;} }"
+    let r = parse(source,opts)
+    assert r.ok()
+    let n: u32 = 0
+    for x in r.nodes {
+        if x.kind() == N_PRIVATENAME {
+            assert x.text(source) == .Some("x")
+            n += 1
+        }
+    }
+    assert n == 3
+    assert parse("class C { #x=1; f(){class D { y!:typeof obj.#\\u0078; }} }",opts).ok()
+    assert !parse("class C { x!:typeof this.#unknown; }",opts).ok()
+    assert !parse("type T = Obj.#x;",opts).ok()
+    assert !parse("type T = typeof obj.#x;",opts).ok()
+}
+
+test "ambient heritage and static prototype" {
+    let opt = Options {language:.Ts,check:true}
+    assert parse("declare const await: any; declare class C extends await {static prototype: C;}",opt).ok()
+    assert parse("declare class C { get \"constructor\"(): number; }",opt).ok()
+    assert !parse("class C { static prototype: C; }",opt).ok()
+    assert !parse("class C extends await {}",opt).ok()
+    assert !parse("class C { get \"constructor\"() {return 1} }",opt).ok()
+}
+
+test "escaped operator after a class field can start another property" {
+    let opt = Options {check:true}
+    let ok = parse("class C { x = 1\n\\u0069n\n y = f() /*\n*/ insta\\u006eceof(){} }",opt)
+    assert ok.ok()
+    let fields: u32 = 0
+    for n in ok.nodes {
+        if n.kind() == N_FIELD || n.kind() == N_METHOD { fields += 1 }
+        assert n.kind() != N_BINARY
+    }
+    assert fields == 4
+    assert !parse("class C { x = 1 \\u0069n y }",opt).ok()
+    assert !parse("x\n\\u0069n y;",opt).ok()
+    assert parse("class C { x = 1\nin obj; }",opt).ok()
+    assert parse("class C { #x; y = #x\nin obj; }",opt).ok()
+    assert !parse("class C { #x; y = #x\n\\u0069n }",Options {}).ok()
+}
+
+test "type operators take postfix types, arrow annotations end after their operand" {
+    let opts = Options {language:.Ts,check:true}
+    let ok: Vec<str> = ["const f = (x:T): keyof (U) => x;", "type T = keyof ((x:T) => void);",
+        "type T = keyof (new() => V);", "type T = keyof (A | B)[];",
+        "type T = readonly (A | B)[];", "type T = readonly [X, Y];", "declare const s: unique symbol;"]
+    for s in ok { assert parse(s,opts).ok() }
+    let no: Vec<str> = ["type T = keyof (x:X) => Y;", "type T = keyof (X) => Y;",
+        "type T = keyof <X>() => X;", "type T = keyof new () => string;",
+        "type T = unique (symbol);", "type T = unique string;", "type T = readonly X;", "type T = readonly (X[]);"]
+    for s in no { assert !parse(s,opts).ok() }
+}

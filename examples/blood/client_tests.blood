@@ -1,0 +1,43 @@
+namespace client
+
+test "parse, inspect, visit and reuse a tree from another Blood package" {
+    let opt = globin.Options { language:.Tsx, check:true, attach:true }
+    let src = "/*note*/ export const view = <span title=\"x&amp;\">{42}</span>;"
+    let tree = globin.parse(src,opt)
+    assert tree.ok() && tree.statements == 1 && tree.comments.len() == 1
+    assert tree.comments[0].owner != globin.NO_OWNER
+    let walk = tree.preorder()
+    let visited: u64 = 0
+    let strings: u64 = 0
+    let cache = tree.materialize(src,globin.Values {})
+    while true {
+        let id = walk.next(tree) ?? globin.NO_OWNER
+        if id == globin.NO_OWNER { break }
+        let n = tree.nodes[id.to_u64()]
+        visited += 1
+        if n.kind() == globin.N_JSXSTRING {
+            assert n.raw(src).eq("\"x&amp;\"")
+            if cache.text(tree,src,id) is .Some(v) { assert v.eq("x&") }
+            else { assert false }
+            strings += 1
+        }
+        if n.kind() == globin.N_NUMBER { assert (n.number(src) ?? 0.0) == 42.0 }
+    }
+    assert visited == tree.nodes.len() && strings == 1
+    let bad = globin.parse_text("const = ;",opt,move tree)
+    assert !bad.ok() && !bad.diagnostics.is_empty()
+    let index = globin.index_source("const = ;")
+    let pos = index.locate("const = ;",bad.diagnostics[0].start)
+    if pos is .Some(at) { assert at.line == 0 }
+    else { assert false }
+}
+
+test "replace a UTF-8 range and supply the next complete source" {
+    let doc = globin.document("let x = 1;",globin.Options {})
+    doc = globin.replace_range(move doc,8,9,"200")
+    assert doc.tree().ok() && doc.text() == "let x = 200;"
+    doc = globin.apply_edit(move doc,"let x = 0;",globin.Edit {start:8,before:11,after:9})
+    assert doc.tree().ok() && doc.text() == "let x = 0;"
+    doc = globin.reparse(move doc,"let x = ;")
+    assert !doc.tree().ok()
+}

@@ -1,0 +1,441 @@
+namespace globin
+
+// Optional ECMAScript static syntax checks. A descending scan of the postorder
+// array enters each production before its descendants. The first subtree ID is
+// the exact scope exit boundary. No parent table or recursion over expressions.
+priv const DECL_VAR: u32 = 1
+priv const DECL_LEX: u32 = 2
+priv const DECL_ARG: u32 = 4
+priv const DECL_LOOSE_ARG: u32 = 8
+priv const DECL_CATCH: u32 = 16
+priv const DECL_BLOCK_FN: u32 = 32
+
+@derive(Copy)
+priv struct Frame {
+    id: u32
+    first: u32
+    body: u32 = NO_OWNER
+    strict: bool
+    ambient: bool = false
+    boundary: bool = false
+    var_scope: u32 = 0
+    barrier_start: u64 = 0
+    private_start: u64 = 0
+}
+
+priv struct Scopes {
+    stack: Vec<Frame> = []
+    names: Map<str,u32> = Map.new()
+    short_ids: Map<u64,()> = Map.new()
+    seen_byte: [bool;256] = [false;256]
+    slots: Map<u64,u32> = Map.new()
+    hoisted: Map<u64,u32> = Map.new()
+    barriers: Vec<Barrier> = []
+    live_private: Map<u32,u32> = Map.new()
+    private_names: Vec<u32> = []
+    exported: Map<u32,u32> = Map.new()
+    local_exports: Vec<u32> = []
+    exporting: u32 = NO_OWNER
+    patterns: Vec<u32> = []
+}
+
+@inline(always)
+priv fn scope_key(id: u32, name: u32) -> u64 { (id.to_u64()<<32) | name.to_u64() }
+
+
+// Exact for any zero to seven bytes, including embedded or final NUL.
+@inline(always) @overflow(wrap)
+priv fn short_key(b: [u8]) -> u64 {
+    let key: u64 = 1
+    for j in 0..b.len() { key = (key << 8) | b[j].to_u64() }
+    key
+}
+
+@inline @overflow(wrap)
+priv fn intern_key(mut c: Scopes, key: u64) -> u32 {
+    if key >= 256 && key < 512 {
+        c.seen_byte[key-256] = true
+        return key.to_u32() | 0x40000000
+    }
+    c.short_ids.ensure(key,()).to_u32() | 0x80000000
+}
+
+@inline
+priv fn intern(mut c: Scopes, n: Node, s: [u8]) -> u32 {
+    if !n.has(F_ESCAPED) {
+        let b = n.content(s)
+        if b.len() <= 7 {
+            let key = short_key(b)
+            if !n.has(F_INVALID) && n.kind() != N_BIGINT { return intern_key(mut c,key) }
+            if key >= 256 && key < 512 && c.seen_byte[key-256] { return key.to_u32() | 0x40000000 }
+            if c.short_ids.index_of_opt(key) is .Some(found) { return found.to_u32() | 0x80000000 }
+        } else if c.names.lookup_bytes(b) is .Some(found) { return found }
+    }
+    let text = n.text(s) ?? ""
+    if text.len() <= 7 { return intern_key(mut c,short_key(text)) }
+    let num = c.names.len().to_u32()
+    c.names.ensure_str(text,num).to_u32()
+}
+
+@inline(always)
+priv fn scoped_error(mut p: Parser, code: u32, n: Node) {
+    problem(mut p,code,n.start.to_u64(),n.end.to_u64(),0)
+}
+
+@inline(always)
+priv fn frame(c: Scopes) -> Frame { c.stack[c.stack.len()-1] }
+
+@inline
+priv fn first_item(t: Tree, id: u32) -> u32 {
+    let first = t.nodes[id.to_u64()].first
+    if first == id { return NO_OWNER }
+    let at = id-1
+    while t.nodes[at.to_u64()].first > first { at = t.nodes[at.to_u64()].first-1 }
+    at
+}
+priv fn item_kind(t: Tree, id: u32, kind: u32) -> u32 {
+    let start = t.nodes[id.to_u64()].first
+    let at = id
+    while at > start {
+        at -= 1
+        let child = t.nodes[at.to_u64()]
+        if child.kind() == kind { return at }
+        at = child.first
+    }
+    NO_OWNER
+}
+
+priv fn strict_directive(t: Tree, id: u32, s: [u8]) -> bool {
+    let at = id
+    let start = t.nodes[id.to_u64()].first
+    while at > start {
+        at -= 1
+        let child = t.nodes[at.to_u64()]
+        if child.kind() == N_DIRECTIVE && at > 0 {
+            let text = t.nodes[at.to_u64()-1].raw(s)
+            if text.eq("\"use strict\"") || text.eq("'use strict'") { return true }
+        }
+        at = child.first
+    }
+    false
+}
+
+priv fn publish(mut p: Parser, mut c: Scopes, who: u32, n: Node) {
+    if c.exported.contains(who) { scoped_error(mut p,D_DUPLICATE,n) }
+    else { c.exported.insert(who,n.start) }
+}
+priv fn strict_binding(mut p: Parser, n: Node) {
+    let k = if n.has(F_ESCAPED) { cooked_word(n.raw(p.src)) }
+        else { keyword(p.src,n.start.to_u64(),n.end.to_u64()) }
+    if k == T_EVAL || k == T_ARGUMENTS || k == T_YIELD || k == T_LET || k == T_STATIC ||
+        k == T_PACKAGE || k == T_INTERFACE || k == T_IMPLEMENTS || k == T_PUBLIC ||
+        k == T_PROTECTED || k == T_PRIVATE { scoped_error(mut p,D_STRICT,n) }
+}
+
+priv fn register(mut p: Parser, mut c: Scopes, n: Node, kind: u32, exporting: bool) {
+    let who = intern(mut c,n,p.src)
+    if exporting { publish(mut p,mut c,who,n) }
+    let f = frame(c)
+    let key = scope_key(if kind == DECL_VAR { f.var_scope } else { f.id },who)
+    let prior: u32 = c.slots.lookup(key) ?? 0
+    let conflict = if p.ts { ts_conflict(kind,prior) } else {
+        match kind {
+            DECL_VAR => (prior & (DECL_LEX | DECL_BLOCK_FN)) != 0
+            DECL_ARG | DECL_CATCH => (prior & ~DECL_VAR) != 0
+            DECL_LOOSE_ARG => (prior & ~(DECL_VAR | DECL_LOOSE_ARG)) != 0
+            DECL_BLOCK_FN => (prior & ~DECL_BLOCK_FN) != 0
+            _ => prior != 0
+        }
+    }
+    if conflict { scoped_error(mut p,D_DUPLICATE,n); return }
+    c.slots.insert(key,prior | kind)
+    if !f.boundary {
+        if kind == DECL_VAR { c.hoisted.insert(key,n.start) }
+        else if kind != DECL_CATCH && kind != DECL_TS_ALIAS && kind != DECL_TS_INTERFACE {
+            c.barriers.push(Barrier {key:scope_key(f.var_scope,who),name:n})
+        }
+    }
+}
+
+// The TS parser allows await as an identifier in internal modules. A local
+// binding survives in the surrounding ES module. An exported variable is
+// rewritten as a property, including bindings nested in an exported pattern.
+@inline
+priv fn namespace_binding(p: Parser, outer: Frame) -> bool {
+    p.ts && p.module && !outer.ambient && p.out.nodes[outer.var_scope.to_u64()].kind() == N_MODULEBLOCK
+}
+priv fn check_await_binding(mut p: Parser, name: Node) {
+    if spelling(name,p.src,"await") { scoped_error(mut p,D_IDENTIFIER,name) }
+}
+
+@inline
+priv fn pattern_step(t: Tree, mut work: Vec<u32>, at: u32, n: Node, k: u32) {
+    if k == N_ARRAYPATTERN || k == N_OBJECTPATTERN {
+        let j = at
+        while j > n.first {
+            j -= 1
+            work.push(j)
+            j = t.nodes[j.to_u64()].first
+        }
+    } else if k == N_PARAMETER {
+        work.push(parameter_binding(t,at))
+    } else if k == N_REST || k == N_DEFAULTPATTERN || k == N_BINDINGPROPERTY {
+        let idx = if k == N_BINDINGPROPERTY && !n.has(F_SHORTHAND) { at-1 } else { first_item(t,at) }
+        work.push(idx)
+    }
+}
+
+// Follow only binding sides, including very deep destructuring. The pending
+// sibling vector is shared across all declarations and contains no source views.
+priv fn pattern_names(mut p: Parser, mut c: Scopes, id: u32, kind: u32, exporting: bool, strict: bool, no_await: bool) {
+    if id == NO_OWNER || p.out.stopped { return }
+    c.patterns.clear()
+    c.patterns.push(id)
+    while !c.patterns.is_empty() && !p.out.stopped {
+        let at = c.patterns.pop() ?? NO_OWNER
+        if at == NO_OWNER { continue }
+        let n = p.out.nodes[at.to_u64()]
+        let k = n.kind()
+        if k == N_BINDING {
+            if strict { strict_binding(mut p,n) }
+            if no_await { check_await_binding(mut p,n) }
+            register(mut p,mut c,n,kind,exporting)
+        } else { pattern_step(p.out,mut c.patterns,at,n,k) }
+    }
+}
+
+priv fn function_scope(mut p: Parser, mut c: Scopes, id: u32, n: Node, exporting: bool) {
+    let outer = frame(c)
+    let k = n.kind()
+    let args = item_kind(p.out,id,N_PARAMETERS)
+    if args == NO_OWNER { return }
+    let body = id-1
+    let block = p.out.nodes[body.to_u64()].kind() == N_BLOCK
+    let pragma = block && strict_directive(p.out,body,p.src)
+    let strict = pragma || outer.strict
+    if k == N_FUNCTIONDECLARATION || k == N_FUNCTION {
+        let name = item_kind(p.out,id,N_BINDING)
+        if name != NO_OWNER {
+            let binding = p.out.nodes[name.to_u64()]
+            if strict && !p.ts { strict_binding(mut p,binding) }
+            if block && namespace_binding(p,outer) { check_await_binding(mut p,binding) }
+            if k == N_FUNCTIONDECLARATION && !n.has(F_ANNEX) {
+                let mode = if p.ts { if block { DECL_TS_IMPLEM } else { DECL_TS_OVERLOAD } }
+                    else if outer.boundary && !(p.module && outer.id == p.out.root()) { DECL_VAR }
+                    else if !outer.strict && !n.has(F_GENERATOR | F_ASYNC) { DECL_BLOCK_FN } else { DECL_LEX }
+                register(mut p,mut c,binding,mode,exporting)
+            }
+        }
+    }
+    let first = p.out.nodes[args.to_u64()].first
+    open_scope(mut c,Frame { id, first, body: if block { body } else { NO_OWNER }, strict, boundary: true })
+    if p.ts {
+        let group = item_kind(p.out,id,N_TYPEPARAMETERS)
+        if group != NO_OWNER {
+            let item = group
+            while item > p.out.nodes[group.to_u64()].first {
+                item -= 1
+                let ident = item_kind(p.out,item,N_BINDING)
+                if ident != NO_OWNER { register(mut p,mut c,p.out.nodes[ident.to_u64()],DECL_TYPE_PARAM,false) }
+                item = p.out.nodes[item.to_u64()].first
+            }
+        }
+    }
+    let simple = true
+    let j = args
+    while j > first {
+        j -= 1
+        let param = p.out.nodes[j.to_u64()]
+        let terminal = if p.ts && j > param.first && p.out.nodes[j.to_u64()-1].kind() == N_TYPEANNOTATION {
+            p.out.nodes[j.to_u64()-1].first
+        } else { j }
+        if param.kind() != N_THISPARAMETER && (terminal <= param.first || p.out.nodes[terminal.to_u64()-1].kind() != N_BINDING) {
+            simple = false
+            break
+        }
+        j = param.first
+    }
+    if pragma && !simple { scoped_error(mut p,D_STRICT,p.out.nodes[args.to_u64()]) }
+    let mode = if simple && !strict && (k == N_FUNCTION || k == N_FUNCTIONDECLARATION) { DECL_LOOSE_ARG } else { DECL_ARG }
+    j = args
+    while j > first {
+        j -= 1
+        pattern_names(mut p,mut c,j,mode,false,strict && (!p.ts || pragma),p.ts && p.module && k == N_ARROW)
+        j = p.out.nodes[j.to_u64()].first
+    }
+}
+
+priv fn check_private(mut p: Parser, mut c: Scopes, id: u32, n: Node) {
+    open_scope(mut c,Frame { id, first:n.first, strict:true })
+    let at = id
+    while at > n.first {
+        at -= 1
+        let field = p.out.nodes[at.to_u64()]
+        if !field.has(F_COMPUTED) && (field.kind() == N_FIELD || field.kind() == N_METHOD || field.kind() == N_ACCESSOR) {
+            let j = at
+            while j > field.first {
+                j -= 1
+                let keynode = p.out.nodes[j.to_u64()]
+                if keynode.kind() == N_PRIVATENAME {
+                    let name = intern(mut c,keynode,p.src)
+                    let prior_count: u32 = c.live_private.lookup(name) ?? 0
+                    c.live_private.insert(name,prior_count+1)
+                    c.private_names.push(name)
+                    let key = scope_key(id,name)
+                    let old: u32 = c.slots.lookup(key) ?? 0
+                    let overload = p.ts && field.kind() == N_METHOD && at > field.first && p.out.nodes[at.to_u64()-1].kind() != N_BLOCK
+                    let mask: u32 = if overload { 0 } else if field.op() == T_GET { 1 } else if field.op() == T_SET { 2 } else { 3 }
+                    let side: u32 = if field.has(F_STATIC) { 4 } else { 0 }
+                    if (old & mask) != 0 || (old != 0 && (old & 4) != side) { scoped_error(mut p,D_DUPLICATE,keynode) }
+                    c.slots.insert(key,old | mask | side)
+                    break
+                }
+                j = keynode.first
+            }
+        }
+        at = field.first
+    }
+}
+priv fn private_reference(mut p: Parser, mut c: Scopes, n: Node) {
+    let who = intern(mut c,n,p.src)
+    if (c.live_private.lookup(who) ?? 0) == 0 { scoped_error(mut p,D_PRIVATE,n) }
+}
+
+priv fn simple_proto(mut p: Parser, id: u32, n: Node) {
+    let i = id
+    let found = false
+    while i > n.first {
+        i -= 1
+        let prop = p.out.nodes[i.to_u64()]
+        if prop.kind() == N_PROPERTY && !prop.has(F_COMPUTED | F_SHORTHAND) && prop.first < i {
+            let key = p.out.nodes[prop.first.to_u64()]
+            if spelling(key,p.src,"__proto__") {
+                if found { scoped_error(mut p,D_DUPLICATE,key); break }
+                found = true
+            }
+        }
+        i = prop.first
+    }
+}
+
+priv fn check_module(mut p: Parser, mut c: Scopes, id: u32, n: Node) {
+    let k = n.kind()
+    if p.ts && k != N_IMPORT && k != N_ATTRIBUTES { return }
+    if k == N_EXPORT { c.exporting = id-1; return }
+    if k == N_EXPORTDEFAULT {
+        let who = intern_key(mut c,short_key("default"))
+        publish(mut p,mut c,who,n)
+        return
+    }
+    let from = item_kind(p.out,id,N_STRING) != NO_OWNER
+    let j = id
+    while j > n.first {
+        j -= 1
+        let item = p.out.nodes[j.to_u64()]
+        if k == N_ATTRIBUTES && item.kind() == N_ATTRIBUTE {
+            let keynode = p.out.nodes[item.first.to_u64()]
+            let who = intern(mut c,keynode,p.src)
+            let slot = scope_key(id,who)
+            if c.slots.contains(slot) { scoped_error(mut p,D_DUPLICATE,keynode) }
+            c.slots.insert(slot,1)
+        } else if k == N_IMPORT {
+            if item.kind() == N_IMPORTDEFAULT || item.kind() == N_IMPORTSPECIFIER || item.kind() == N_IMPORTNAMESPACE {
+                register(mut p,mut c,p.out.nodes[j.to_u64()-1],if p.ts { DECL_TS_IMPORT } else { DECL_LEX },false)
+            }
+        } else if item.kind() == N_EXPORTSPECIFIER {
+            let named = p.out.nodes[j.to_u64()-1]
+            let who = intern(mut c,named,p.src)
+            publish(mut p,mut c,who,named)
+            if !from { c.local_exports.push(item.first) }
+        } else if k == N_EXPORTALL && (item.kind() == N_NAME || (item.kind() == N_STRING && j == n.first && j+1 < id && p.out.nodes[j.to_u64()+1].kind() == N_STRING)) {
+            let who = intern(mut c,item,p.src)
+            publish(mut p,mut c,who,item)
+        }
+        j = item.first
+    }
+}
+
+priv fn check_scopes(mut p: Parser, schedule: [u64]) {
+    let c = Scopes {}
+    let root = p.out.root()
+    open_scope(mut c,Frame { id:root, first:0, boundary:true, ambient:p.options.language == .Dts, strict:p.module || strict_directive(p.out,root,p.src) })
+    let top = root
+    let internal = false
+    let group = schedule.len()
+    while group > 0 && !p.out.stopped {
+        group -= 1
+        let bits = schedule[group] & 0x1fffff
+        while bits != 0 && !p.out.stopped {
+            let i = top-1-bits.trailing_zeros().to_u32()
+            bits &= bits-1
+            while frame(c).first > i { close_scope(mut p,mut c) }
+            let n = p.out.nodes[i.to_u64()]
+            let k = n.kind()
+            let outer = frame(c)
+            let named = i == c.exporting
+            match k {
+                N_VARIABLE => {
+                    let j = i
+                    let kind = if n.op() == T_VAR { DECL_VAR } else { DECL_LEX }
+                    let local = namespace_binding(p,outer) && !n.has(F_DECLARE) && p.out.nodes[i.to_u64()+1].kind() != N_EXPORT
+                    while j > n.first {
+                        j -= 1
+                        let decl = p.out.nodes[j.to_u64()]
+                        if decl.kind() == N_VARIABLEITEM {
+                            pattern_names(mut p,mut c,first_item(p.out,j),kind,named,false,local)
+                        }
+                        j = decl.first
+                    }
+                }
+                N_METHOD | N_FUNCTION | N_FUNCTIONDECLARATION | N_ARROW => function_scope(mut p,mut c,i,n,named)
+                N_CLASS | N_CLASSDECLARATION => {
+                    let local = namespace_binding(p,outer) && !n.has(F_DECLARE)
+                    if k == N_CLASSDECLARATION || local {
+                        let name = item_kind(p.out,i,N_BINDING)
+                        if name != NO_OWNER {
+                            let binding = p.out.nodes[name.to_u64()]
+                            if local { check_await_binding(mut p,binding) }
+                            if k == N_CLASSDECLARATION {
+                                let mode = if !p.ts { DECL_LEX } else if n.has(F_DECLARE) || outer.ambient { DECL_AMBIENT_CLASS } else { DECL_TS_CLASS }
+                                register(mut p,mut c,binding,mode,named)
+                            }
+                        }
+                    }
+                    open_scope(mut c,Frame { id:i,first:n.first,strict:true })
+                }
+                N_MODULEBLOCK => open_scope(mut c,Frame {id:i,first:n.first,boundary:true,strict:outer.strict,ambient:p.out.nodes[i.to_u64()+1].has(F_DECLARE)})
+                N_INTERFACE | N_TYPEALIAS | N_NAMESPACE | N_ENUM | N_IMPORTEQUALS => {
+                    if k == N_NAMESPACE || k == N_ENUM { internal = true }
+                    check_ts_binding(mut p,mut c,i,n)
+                }
+                N_CLASSBODY => check_private(mut p,mut c,i,n)
+                N_PRIVATENAME => private_reference(mut p,mut c,n)
+                N_OBJECT => simple_proto(mut p,i,n)
+                N_BLOCK | N_FOR | N_FORIN | N_FOROF | N_SWITCH => {
+                    if i != outer.body { open_scope(mut c,Frame { id:i,first:n.first,strict:outer.strict }) }
+                }
+                N_STATICBLOCK => open_scope(mut c,Frame { id:i,first:n.first,strict:true,boundary:true,body:i-1 })
+                N_CATCH => {
+                    open_scope(mut c,Frame { id:i,first:n.first,strict:outer.strict,body:i-1 })
+                    let arg = first_item(p.out,i)
+                    if arg != NO_OWNER && arg != i-1 {
+                        let mode = if p.out.nodes[arg.to_u64()].kind() == N_BINDING { DECL_CATCH } else { DECL_LEX }
+                        pattern_names(mut p,mut c,arg,mode,false,false,namespace_binding(p,outer))
+                    }
+                }
+                N_IMPORT | N_EXPORT | N_EXPORTALL | N_EXPORTLIST | N_EXPORTDEFAULT | N_ATTRIBUTES => check_module(mut p,mut c,i,n)
+                _ => {}
+            }
+        }
+        top = group.to_u32()*21
+    }
+    while c.stack.len() > 1 { close_scope(mut p,mut c) }
+    if p.saw_await_ref && internal && p.module && p.options.language != .Dts && p.out.diagnostics.is_empty() {
+        check_captures(mut p,mut c)
+    }
+    for index in c.local_exports {
+        let n = p.out.nodes[index.to_u64()]
+        let who = intern(mut c,n,p.src)
+        if !c.slots.contains(scope_key(root,who)) { scoped_error(mut p,D_EXPORT,n) }
+    }
+}

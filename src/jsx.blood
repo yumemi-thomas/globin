@@ -1,0 +1,427 @@
+namespace globin
+
+// In element text and attribute strings even comment delimiters and backslashes
+// are ordinary characters. Only braces hand control back to the JS scanner.
+// Qualified names are productions with exact child spans. Whitespace and
+// comments around the separator are trivia and do not change the name.
+@overflow(wrap)
+priv fn jsx_name(mut p: Parser, start: u64, member: bool) -> u64 {
+    let m = next_id(p)
+    let i = start
+    let wrapper: u32 = 0
+    while true {
+        let a = i
+        if i < p.src.len() && name_start(p.src[i]) {
+            i = ascii_end(mut p,i)
+            let e = ch(p.src,i)
+            // These next bytes cannot start a qualified-name separator.
+            if wrapper == 0 && (e == '>' || e == '=' || (e == '/' && ch(p.src,i+1) == '>') ||
+                (e == ' ' && name_start(ch(p.src,i+1)))) {
+                leaf(mut p,a,i,N_JSXNAME)
+                return i
+            }
+        }
+        while i < p.src.len() {
+            let c = p.src[i]
+            if c >= 128 {
+                if !valid_cp(scalar(p.src,i),i == a) { break }
+                i += width(c)
+            } else if name_start(c) || (i != a && (decimal(c) || c == '-')) { i += 1 }
+            else { break }
+        }
+        if i == a { problem(mut p,D_JSX,start,i,0) }
+        leaf(mut p,a,i,N_JSXNAME)
+        if wrapper != 0 { put(mut p,m,start,i,wrapper) }
+        if p.out.stopped || i == a || wrapper == N_JSXNAMESPACEDNAME { break }
+        let sep = i
+        let c = ch(p.src,sep)
+        let count = p.out.comments.len()
+        let was = p.lf
+        if c <= 32 || c >= 128 || (c == '/' && ch(p.src,i+1) != '>') {
+            sep = jsx_skip(mut p,i)
+            c = ch(p.src,sep)
+        }
+        if c == '.' && member { wrapper = N_JSXMEMBEREXPRESSION }
+        else if c == ':' && wrapper == 0 { wrapper = N_JSXNAMESPACEDNAME }
+        else {
+            if sep != i { p.out.comments.truncate(count); p.lf = was }
+            break
+        }
+        i = jsx_skip(mut p,sep+1)
+    }
+    i
+}
+priv fn jsx_same(p: Parser, left: u64, after: u64, right: u64) -> bool {
+    if after-left != next_id(p)-right { return false }
+    for i in 0..(after-left) {
+        let a = p.out.nodes[left+i]
+        let b = p.out.nodes[right+i]
+        if a.kind() != b.kind() { return false }
+        if a.kind() == N_JSXNAME && !a.raw(p.src).eq(b.raw(p.src)) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn jsx_hole(mut p: Parser, start: u64, attribute: bool, required: bool) -> u64 {
+    let m = next_id(p)
+    p.end = (start+1).to_u32()
+    bump(mut p)
+    if !attribute && p.trial == 0 && !p.out.stopped {
+        let at: u64 = p.at.to_u64()
+        let end_bad: u64 = if p.k == '<' { at } else { p.end.to_u64() }
+        if (p.k == '<' || p.k == '?' || p.k == ':' || p.k == ',' || p.k == ';' || p.k == ')' || p.k == ']') &&
+            ch(p.src,end_bad) == '<' && ch(p.src,end_bad+1) == '/' {
+            problem(mut p,D_JSX,at,end_bad,0)
+            leaf(mut p,at,end_bad,N_ERROR)
+            put(mut p,m,start,end_bad,N_JSXEXPRESSION | F_INVALID)
+            return end_bad
+        }
+    }
+    let spread = eat(mut p,T_ELLIPSIS)
+    if p.k != '}' {
+        if !easy_end(mut p,ASSIGN) { delimited_expr(mut p,ASSIGN) }
+    } else if attribute || spread || required { error_at(mut p,D_JSX) }
+    if !attribute && p.k != '}' && p.trial == 0 && !p.out.stopped { recover_jsx_end(mut p,m) }
+    if p.k == ';' { repair_close_brace(mut p) }
+    if required != spread && attribute { error_at(mut p,D_JSX) }
+    let end = if p.k == '}' { p.end.to_u64() } else { p.at.to_u64() }
+    if p.k != '}' { expected(mut p,'}') }
+    put(mut p,m,start,end,if spread { N_JSXSPREAD } else { N_JSXEXPRESSION })
+    end
+}
+@overflow(wrap)
+priv fn jsx_value(mut p: Parser, a: u64) -> u64 {
+    let q = ch(p.src,a)
+    if q == '"' || q == '\'' {
+        let i = jsx_quote_prefix(p.src,a+1,q)
+        let f: u32 = 0
+        while i < p.src.len() && p.src[i] != q {
+            if p.src[i] == '&' { f |= F_ESCAPED }
+            i += 1
+        }
+        if i == p.src.len() { problem(mut p,D_JSX,a,i,0) } else { i += 1 }
+        leaf(mut p,a,i,N_JSXSTRING | f)
+        return i
+    }
+    if q == '{' { return jsx_hole(mut p,a,true,false) }
+    if (q == '=' || q == '<') && p.trial == 0 {
+        let pos: u64 = a+1
+        if q == '=' && ch(p.src,pos) == '<' { pos += 1 }
+        if ch(p.src,pos) == '{' {
+            problem(mut p,D_JSX,a,pos,0)
+            leaf(mut p,a,pos,N_ERROR)
+            return jsx_hole(mut p,pos,true,false)
+        }
+    }
+    if q == '<' { return element(mut p,a) }
+    problem(mut p,D_JSX,a,a,0)
+    a
+}
+@overflow(wrap)
+priv fn element(mut p: Parser, a: u64) -> u64 {
+    if p.out.stopped { return p.src.len() }
+    if !enter(mut p) { return p.src.len() }
+    let m = next_id(p)
+    let name_start_at = jsx_skip(mut p,a+1)
+    let fragment = ch(p.src,name_start_at) == '>'
+    let name_end = if fragment { name_start_at } else { jsx_name(mut p,name_start_at,true) }
+    let i = jsx_skip(mut p,name_end)
+    let arg_end = next_id(p)
+    if p.ts && ch(p.src,i) == '<' {
+        p.end = i.to_u32()
+        bump(mut p)
+        type_args(mut p)
+        i = p.at.to_u64()
+    }
+    let single = false
+    let interrupted: bool = false
+    while !p.out.stopped {
+        i = jsx_skip(mut p,i)
+        let c = ch(p.src,i)
+        if c == '>' { i += 1; break }
+        if c == '/' {
+            i = jsx_skip(mut p,i+1)
+            if ch(p.src,i) == '>' { i += 1; single = true; break }
+            problem(mut p,D_JSX,i,i,0)
+            continue
+        }
+        if i >= p.src.len() { break }
+        if c == '<' {
+            problem(mut p,D_JSX,a,i,0)
+            break
+        }
+        let begin = i
+        let j = next_id(p)
+        if c == '{' {
+            i = jsx_hole(mut p,i,true,true)
+        } else {
+            i = jsx_name(mut p,i,false)
+            let end_name = i
+            i = jsx_skip(mut p,i)
+            let end_attr = end_name
+            if ch(p.src,i) == '=' {
+                i = jsx_skip(mut p,i+1)
+                i = jsx_value(mut p,i)
+                end_attr = i
+            }
+            put(mut p,j,begin,end_attr,N_JSXATTRIBUTE)
+        }
+        if i == begin {
+            if p.trial == 0 && end_of_tag(p,c,i,a,m,j) {
+                p.out.nodes.truncate(j)
+                interrupted = true
+                break
+            }
+            i += width(c)
+            while i < p.src.len() {
+                let bad: u8 = p.src[i]
+                if bad <= 32 || bad >= 128 || name_start(bad) || bad == '<' || bad == '>' ||
+                    bad == '/' || bad == '{' || bad == ')' || bad == ';' { break }
+                i += 1
+            }
+        }
+    }
+    let f: u32 = if single { F_SELF } else { 0 }
+    put(mut p,m,a,i,N_JSXOPEN | f)
+    while !single && !interrupted && !p.out.stopped {
+        let c = ch(p.src,i)
+        if i == p.src.len() {
+            // The nearest unfinished element or JavaScript expression
+            // already explains EOF. Mark every unfinished ancestor.
+            unfinished_tag(mut p,a,i)
+            f |= F_INVALID
+            break
+        }
+        if c == '{' {
+            i = jsx_hole(mut p,i,false,false)
+        } else if c == '<' {
+            if ch(p.src,i+1) == '/' {
+                let j = next_id(p)
+                let begin = i
+                // One nonempty unqualified name, byte-for-byte before '>'.
+                // Still emit both closing records at their own source spans.
+                if arg_end == m+1 {
+                    let opening: Node = p.out.nodes[m]
+                    let end_simple: u64 = i+2+(opening.end-opening.start).to_u64()
+                    if opening.start < opening.end && end_simple < p.src.len() && p.src[end_simple] == '>' &&
+                        opening.raw(p.src).eq(p.src[i+2..end_simple]) {
+                        leaf(mut p,i+2,end_simple,N_JSXNAME)
+                        i = end_simple+1
+                        put(mut p,j,begin,i,N_JSXCLOSE)
+                        break
+                    }
+                }
+                let comments: u64 = p.out.comments.len()
+                let had_line: bool = p.lf
+                let from = jsx_skip(mut p,i+2)
+                let end_name = if ch(p.src,from) == '>' { from } else { jsx_name(mut p,from,true) }
+                if !jsx_same(p,m,arg_end,j) {
+                    problem(mut p,D_JSX,from,end_name,0)
+                    if p.trial == 0 && !p.out.stopped && end_name-i <= 512 && outer_close(p,m,j) {
+                        p.out.nodes.truncate(j)
+                        p.out.comments.truncate(comments)
+                        p.lf = had_line
+                        f |= F_INVALID
+                        break
+                    }
+                }
+                i = jsx_skip(mut p,end_name)
+                if ch(p.src,i) != '>' { problem(mut p,D_JSX,begin,i,0) }
+                else { i += 1 }
+                put(mut p,j,begin,i,N_JSXCLOSE)
+                break
+            }
+            i = element(mut p,i)
+        } else {
+            let begin = i
+            let flags: u32 = 0
+            while i < p.src.len() {
+                if i+16 <= p.src.len() {
+                    let span = jsx_text_prefix(p.src,i)
+                    i += span
+                    if span == 16 { continue }
+                }
+                let b = p.src[i]
+                if b == '{' || b == '<' { break }
+                if b == '}' || b == '>' {
+                    if (flags & F_INVALID) == 0 { problem(mut p,D_JSX,i,i+1,0) }
+                    flags |= F_INVALID
+                }
+                if b == '&' || b == '\r' { flags |= F_ESCAPED }
+                i += 1
+            }
+            leaf(mut p,begin,i,N_JSXTEXT | flags)
+        }
+    }
+    put(mut p,m,a,i,f | if fragment { N_JSXFRAGMENT } else { N_JSXELEMENT })
+    leave(mut p)
+    i
+}
+
+priv fn jsx(mut p: Parser) {
+    let end = element(mut p,p.at.to_u64())
+    if !p.out.stopped {
+        p.end = end.to_u32()
+        bump(mut p)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn jsx_skip(mut p: Parser, start: u64) -> u64 {
+    let i = start
+    if i < p.src.len() {
+        let c = p.src[i]
+        if c == ' ' && i+1 < p.src.len() { i += 1; c = p.src[i] }
+        if JSX_TIGHT[c.to_u64()] || (c == '/' && ch(p.src,i+1) == '>') { return i }
+    }
+    skip(mut p,i)
+}
+
+// Each of <, >, {, }, & has a distinct low nibble. The remaining lanes
+// select 0xff, impossible in UTF-8. CR shares a lane with the closing brace.
+priv const JSX_EVENTS: [u8; 16] = [
+    255, 255, 255, 255, 255, 255, 38, 255, 255, 255, 255, 123, 60, 125, 62, 255,
+]
+
+
+@inline(always) @overflow(wrap)
+priv fn jsx_text_prefix(s: [u8], i: u64) -> u64 {
+    let x = std.simd.u8x16.load(s,i)
+    let probe = std.simd.u8x16.from_array(JSX_EVENTS).swizzle(x & std.simd.u8x16.splat(15))
+    let hits = ((x == probe) | (x == std.simd.u8x16.splat(13))).bitmask()
+    (hits | 65536).trailing_zeros().to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn jsx_quote_prefix(s: [u8], from: u64, quote: u8) -> u64 {
+    let i = from
+    while i+16 <= s.len() {
+        let x = std.simd.u8x16.load(s,i)
+        let hits = ((x == std.simd.u8x16.splat(quote)) | (x == std.simd.u8x16.splat('&'))).bitmask()
+        if hits != 0 { return i+hits.trailing_zeros().to_u64() }
+        i += 16
+    }
+    i
+}
+
+// No TSX disambiguator follows this plain word. Leave possible
+// const/in/out modifiers, extends clauses, escapes and trivia to type_params.
+// No source is consumed. The only effect is refreshing a pure name mask.
+@overflow(wrap)
+priv fn rules_out_tsx_arrow(mut p: Parser) -> bool {
+    let i = p.end.to_u64()
+    let c = ch(p.src,i)
+    if c == '>' { return true }
+    if !name_start(c) { return false }
+    let end = ascii_end(mut p,i)
+    let b = ch(p.src,end)
+    if b == ' ' && c != 'c' && c != 'o' && c != 'i' {
+        b = ch(p.src,end+1)
+        if name_start(b) && b != 'e' { return true }
+    }
+    b == '>' || b == '.' || b == ':' || b == '-' || b == '{' ||
+        (b == '/' && ch(p.src,end+1) == '>')
+}
+
+@cold @overflow(wrap)
+priv fn end_of_tag(p: Parser, c: u8, i: u64, a: u64, m: u64, j: u64) -> bool {
+    if j > m+24 { return false }
+    for z in m..j {
+        let kind = p.out.nodes[z].kind()
+        if kind == N_JSXEXPRESSION || kind == N_JSXSPREAD { return false }
+    }
+    c == ')' || c == ';' || c == '(' || c == ']' || c == '}' || c == ',' ||
+        (c == '.' && i > a && name_part(ch(p.src,i-1)) && name_start(ch(p.src,i+1)))
+}
+
+@cold
+priv fn unfinished_tag(mut p: Parser, a: u64, i: u64) {
+    if !p.out.diagnostics.is_empty() {
+        let last_error = p.out.diagnostics[p.out.diagnostics.len()-1]
+        if last_error.start.to_u64() >= a && last_error.end.to_u64() == i { return }
+    }
+    problem(mut p,D_JSX,a,i,0)
+}
+
+// Walk only completed sibling roots. No scan through a function, an
+// attribute or a JavaScript expression in progress. Bound the search on
+// malformed input even when many generations share one closing name.
+@cold @overflow(wrap)
+priv fn parent_open(p: Parser, m: u64) -> u64 {
+    let i = m
+    for step in 0..48 {
+        if i == 0 { break }
+        let n = p.out.nodes[i-1]
+        let k = n.kind()
+        if k == N_JSXOPEN && !n.has(F_SELF) { return i-1 }
+        if k != N_JSXTEXT && k != N_JSXEXPRESSION && k != N_JSXSPREAD && k != N_JSXELEMENT && k != N_JSXFRAGMENT { break }
+        i = n.first.to_u64()
+    }
+    next_id(p)
+}
+
+// Return one past the last name node. A fragment has no name nodes.
+@cold @overflow(wrap)
+priv fn label_end(p: Parser, open: u64) -> u64 {
+    let m = p.out.nodes[open].first.to_u64()
+    if open == m { return m }
+    let i = open
+    for step in 0..48 {
+        let n = p.out.nodes[i-1]
+        if n.first.to_u64() == m { return i }
+        i = n.first.to_u64()
+    }
+    next_id(p)
+}
+
+@cold @overflow(wrap)
+priv fn outer_close(p: Parser, m: u64, j: u64) -> bool {
+    let cursor = m
+    for steps in 0..8 {
+        let open = parent_open(p,cursor)
+        if open == next_id(p) { return false }
+        let begin = p.out.nodes[open].first.to_u64()
+        let end = label_end(p,open)
+        if end <= open && jsx_same(p,begin,end,j) { return true }
+        cursor = begin
+    }
+    false
+}
+
+// Once the JavaScript parse has actually failed, the final comparison
+// may instead be a missing } followed by the current closing tag.
+// Reclaim only an adjacent, invalid regex RHS with a matching name.
+// Valid comparisons with a regex literal never enter recovery.
+@cold @overflow(wrap)
+priv fn recover_jsx_end(mut p: Parser, m: u64) {
+    let total = next_id(p)
+    let count = p.out.diagnostics.len()
+    if total < m+3 || count == 0 { return }
+    let cmp = p.out.nodes[total-1]
+    let re = p.out.nodes[total-2]
+    let slash = re.start.to_u64()
+    if cmp.kind() != N_BINARY || cmp.op() != '<' || re.kind() != N_REGEXP || !re.has(F_INVALID) ||
+        slash == 0 || p.src[slash-1] != '<' { return }
+    let error = p.out.diagnostics[count-1]
+    if error.code != D_REGEX || error.start != re.start || error.end != re.end { return }
+    let open = parent_open(p,m)
+    if open == total { return }
+    let name = label_end(p,open)
+    if name > open { return }
+    let from = slash+1
+    if name == p.out.nodes[open].first.to_u64() {
+        if ch(p.src,from) != '>' { return }
+    } else {
+        let raw = p.out.nodes[name-1].raw(p.src)
+        if raw.len() == 0 || raw.len() > 512 || ch(p.src,from+raw.len()) != '>' ||
+            !raw.eq(p.src[from..from+raw.len()]) { return }
+    }
+    let comments = p.out.comments.len()
+    while comments > 0 && p.out.comments[comments-1].start.to_u64() >= slash {
+        comments -= 1
+    }
+    let saved = Mark { k:'<',flags:0,lf:false,at:slash-1,end:slash,prev:p.out.nodes[total-3].end.to_u64(),
+        nodes:total-2,comments,errors:count-1,ctx:p.ctx }
+    rewind(mut p,saved)
+}

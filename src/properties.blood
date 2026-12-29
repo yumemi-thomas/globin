@@ -1,0 +1,1218 @@
+// Unicode 17.0.0 Property[Value]Aliases.txt. See LICENSE-UNICODE and scripts/properties.py.
+namespace globin
+priv fn property_kind(word: [u8]) -> u32 {
+    if word.is_empty() || word.len() > 64 { return 0 }
+    match (word.len() << 8) | word[0].to_u64() {
+        323 => {
+            if word.eq("C") { return 2 }
+            0
+        }
+        332 => {
+            if word.eq("L") { return 2 }
+            0
+        }
+        333 => {
+            if word.eq("M") { return 2 }
+            0
+        }
+        334 => {
+            if word.eq("N") { return 2 }
+            0
+        }
+        336 => {
+            if word.eq("P") { return 2 }
+            0
+        }
+        339 => {
+            if word.eq("S") { return 2 }
+            0
+        }
+        346 => {
+            if word.eq("Z") { return 2 }
+            0
+        }
+        579 => {
+            if word.eq("CI") { return 1 }
+            if word.eq("Cc") { return 2 }
+            if word.eq("Cf") { return 2 }
+            if word.eq("Cn") { return 2 }
+            if word.eq("Co") { return 2 }
+            if word.eq("Cs") { return 2 }
+            0
+        }
+        580 => {
+            if word.eq("DI") { return 1 }
+            0
+        }
+        588 => {
+            if word.eq("LC") { return 2 }
+            if word.eq("Ll") { return 2 }
+            if word.eq("Lm") { return 2 }
+            if word.eq("Lo") { return 2 }
+            if word.eq("Lt") { return 2 }
+            if word.eq("Lu") { return 2 }
+            0
+        }
+        589 => {
+            if word.eq("Mc") { return 2 }
+            if word.eq("Me") { return 2 }
+            if word.eq("Mn") { return 2 }
+            0
+        }
+        590 => {
+            if word.eq("Nd") { return 2 }
+            if word.eq("Nl") { return 2 }
+            if word.eq("No") { return 2 }
+            0
+        }
+        592 => {
+            if word.eq("Pc") { return 2 }
+            if word.eq("Pd") { return 2 }
+            if word.eq("Pe") { return 2 }
+            if word.eq("Pf") { return 2 }
+            if word.eq("Pi") { return 2 }
+            if word.eq("Po") { return 2 }
+            if word.eq("Ps") { return 2 }
+            0
+        }
+        594 => {
+            if word.eq("RI") { return 1 }
+            0
+        }
+        595 => {
+            if word.eq("SD") { return 1 }
+            if word.eq("Sc") { return 2 }
+            if word.eq("Sk") { return 2 }
+            if word.eq("Sm") { return 2 }
+            if word.eq("So") { return 2 }
+            0
+        }
+        598 => {
+            if word.eq("VS") { return 1 }
+            0
+        }
+        601 => {
+            if word.eq("Yi") { return 4 }
+            0
+        }
+        602 => {
+            if word.eq("Zl") { return 2 }
+            if word.eq("Zp") { return 2 }
+            if word.eq("Zs") { return 2 }
+            0
+        }
+        833 => {
+            if word.eq("Any") { return 1 }
+            0
+        }
+        835 => {
+            if word.eq("CWL") { return 1 }
+            if word.eq("CWT") { return 1 }
+            if word.eq("CWU") { return 1 }
+            0
+        }
+        836 => {
+            if word.eq("Dep") { return 1 }
+            if word.eq("Dia") { return 1 }
+            0
+        }
+        837 => {
+            if word.eq("Ext") { return 1 }
+            0
+        }
+        840 => {
+            if word.eq("Han") { return 4 }
+            if word.eq("Hex") { return 1 }
+            0
+        }
+        841 => {
+            if word.eq("IDC") { return 1 }
+            if word.eq("IDS") { return 1 }
+            0
+        }
+        844 => {
+            if word.eq("LOE") { return 1 }
+            if word.eq("Lao") { return 4 }
+            0
+        }
+        845 => {
+            if word.eq("Mro") { return 4 }
+            0
+        }
+        846 => {
+            if word.eq("Nko") { return 4 }
+            0
+        }
+        854 => {
+            if word.eq("Vai") { return 4 }
+            0
+        }
+        1089 => {
+            if word.eq("AHex") { return 1 }
+            if word.eq("Adlm") { return 4 }
+            if word.eq("Aghb") { return 4 }
+            if word.eq("Ahom") { return 4 }
+            if word.eq("Arab") { return 4 }
+            if word.eq("Armi") { return 4 }
+            if word.eq("Armn") { return 4 }
+            if word.eq("Avst") { return 4 }
+            0
+        }
+        1090 => {
+            if word.eq("Bali") { return 4 }
+            if word.eq("Bamu") { return 4 }
+            if word.eq("Bass") { return 4 }
+            if word.eq("Batk") { return 4 }
+            if word.eq("Beng") { return 4 }
+            if word.eq("Berf") { return 4 }
+            if word.eq("Bhks") { return 4 }
+            if word.eq("Bopo") { return 4 }
+            if word.eq("Brah") { return 4 }
+            if word.eq("Brai") { return 4 }
+            if word.eq("Bugi") { return 4 }
+            if word.eq("Buhd") { return 4 }
+            0
+        }
+        1091 => {
+            if word.eq("CWCF") { return 1 }
+            if word.eq("CWCM") { return 1 }
+            if word.eq("Cakm") { return 4 }
+            if word.eq("Cans") { return 4 }
+            if word.eq("Cari") { return 4 }
+            if word.eq("Cham") { return 4 }
+            if word.eq("Cher") { return 4 }
+            if word.eq("Chrs") { return 4 }
+            if word.eq("Copt") { return 4 }
+            if word.eq("Cpmn") { return 4 }
+            if word.eq("Cprt") { return 4 }
+            if word.eq("Cyrl") { return 4 }
+            0
+        }
+        1092 => {
+            if word.eq("Dash") { return 1 }
+            if word.eq("Deva") { return 4 }
+            if word.eq("Diak") { return 4 }
+            if word.eq("Dogr") { return 4 }
+            if word.eq("Dsrt") { return 4 }
+            if word.eq("Dupl") { return 4 }
+            0
+        }
+        1093 => {
+            if word.eq("EMod") { return 1 }
+            if word.eq("Egyp") { return 4 }
+            if word.eq("Elba") { return 4 }
+            if word.eq("Elym") { return 4 }
+            if word.eq("Ethi") { return 4 }
+            0
+        }
+        1095 => {
+            if word.eq("Gara") { return 4 }
+            if word.eq("Geor") { return 4 }
+            if word.eq("Glag") { return 4 }
+            if word.eq("Gong") { return 4 }
+            if word.eq("Gonm") { return 4 }
+            if word.eq("Goth") { return 4 }
+            if word.eq("Gran") { return 4 }
+            if word.eq("Grek") { return 4 }
+            if word.eq("Gujr") { return 4 }
+            if word.eq("Gukh") { return 4 }
+            if word.eq("Guru") { return 4 }
+            0
+        }
+        1096 => {
+            if word.eq("Hang") { return 4 }
+            if word.eq("Hani") { return 4 }
+            if word.eq("Hano") { return 4 }
+            if word.eq("Hatr") { return 4 }
+            if word.eq("Hebr") { return 4 }
+            if word.eq("Hira") { return 4 }
+            if word.eq("Hluw") { return 4 }
+            if word.eq("Hmng") { return 4 }
+            if word.eq("Hmnp") { return 4 }
+            if word.eq("Hrkt") { return 4 }
+            if word.eq("Hung") { return 4 }
+            0
+        }
+        1097 => {
+            if word.eq("IDSB") { return 1 }
+            if word.eq("IDST") { return 1 }
+            if word.eq("Ideo") { return 1 }
+            if word.eq("Ital") { return 4 }
+            0
+        }
+        1098 => {
+            if word.eq("Java") { return 4 }
+            0
+        }
+        1099 => {
+            if word.eq("Kali") { return 4 }
+            if word.eq("Kana") { return 4 }
+            if word.eq("Kawi") { return 4 }
+            if word.eq("Khar") { return 4 }
+            if word.eq("Khmr") { return 4 }
+            if word.eq("Khoj") { return 4 }
+            if word.eq("Kits") { return 4 }
+            if word.eq("Knda") { return 4 }
+            if word.eq("Krai") { return 4 }
+            if word.eq("Kthi") { return 4 }
+            0
+        }
+        1100 => {
+            if word.eq("Lana") { return 4 }
+            if word.eq("Laoo") { return 4 }
+            if word.eq("Latn") { return 4 }
+            if word.eq("Lepc") { return 4 }
+            if word.eq("Limb") { return 4 }
+            if word.eq("Lina") { return 4 }
+            if word.eq("Linb") { return 4 }
+            if word.eq("Lisu") { return 4 }
+            if word.eq("Lyci") { return 4 }
+            if word.eq("Lydi") { return 4 }
+            0
+        }
+        1101 => {
+            if word.eq("Mahj") { return 4 }
+            if word.eq("Maka") { return 4 }
+            if word.eq("Mand") { return 4 }
+            if word.eq("Mani") { return 4 }
+            if word.eq("Marc") { return 4 }
+            if word.eq("Mark") { return 2 }
+            if word.eq("Math") { return 1 }
+            if word.eq("Medf") { return 4 }
+            if word.eq("Mend") { return 4 }
+            if word.eq("Merc") { return 4 }
+            if word.eq("Mero") { return 4 }
+            if word.eq("Miao") { return 4 }
+            if word.eq("Mlym") { return 4 }
+            if word.eq("Modi") { return 4 }
+            if word.eq("Mong") { return 4 }
+            if word.eq("Mroo") { return 4 }
+            if word.eq("Mtei") { return 4 }
+            if word.eq("Mult") { return 4 }
+            if word.eq("Mymr") { return 4 }
+            0
+        }
+        1102 => {
+            if word.eq("Nagm") { return 4 }
+            if word.eq("Nand") { return 4 }
+            if word.eq("Narb") { return 4 }
+            if word.eq("Nbat") { return 4 }
+            if word.eq("Newa") { return 4 }
+            if word.eq("Nkoo") { return 4 }
+            if word.eq("Nshu") { return 4 }
+            0
+        }
+        1103 => {
+            if word.eq("Ogam") { return 4 }
+            if word.eq("Olck") { return 4 }
+            if word.eq("Onao") { return 4 }
+            if word.eq("Orkh") { return 4 }
+            if word.eq("Orya") { return 4 }
+            if word.eq("Osge") { return 4 }
+            if word.eq("Osma") { return 4 }
+            if word.eq("Ougr") { return 4 }
+            0
+        }
+        1104 => {
+            if word.eq("Palm") { return 4 }
+            if word.eq("Pauc") { return 4 }
+            if word.eq("Perm") { return 4 }
+            if word.eq("Phag") { return 4 }
+            if word.eq("Phli") { return 4 }
+            if word.eq("Phlp") { return 4 }
+            if word.eq("Phnx") { return 4 }
+            if word.eq("Plrd") { return 4 }
+            if word.eq("Prti") { return 4 }
+            0
+        }
+        1105 => {
+            if word.eq("Qaac") { return 4 }
+            if word.eq("Qaai") { return 4 }
+            0
+        }
+        1106 => {
+            if word.eq("Rjng") { return 4 }
+            if word.eq("Rohg") { return 4 }
+            if word.eq("Runr") { return 4 }
+            0
+        }
+        1107 => {
+            if word.eq("Samr") { return 4 }
+            if word.eq("Sarb") { return 4 }
+            if word.eq("Saur") { return 4 }
+            if word.eq("Sgnw") { return 4 }
+            if word.eq("Shaw") { return 4 }
+            if word.eq("Shrd") { return 4 }
+            if word.eq("Sidd") { return 4 }
+            if word.eq("Sidt") { return 4 }
+            if word.eq("Sind") { return 4 }
+            if word.eq("Sinh") { return 4 }
+            if word.eq("Sogd") { return 4 }
+            if word.eq("Sogo") { return 4 }
+            if word.eq("Sora") { return 4 }
+            if word.eq("Soyo") { return 4 }
+            if word.eq("Sund") { return 4 }
+            if word.eq("Sunu") { return 4 }
+            if word.eq("Sylo") { return 4 }
+            if word.eq("Syrc") { return 4 }
+            0
+        }
+        1108 => {
+            if word.eq("Tagb") { return 4 }
+            if word.eq("Takr") { return 4 }
+            if word.eq("Tale") { return 4 }
+            if word.eq("Talu") { return 4 }
+            if word.eq("Taml") { return 4 }
+            if word.eq("Tang") { return 4 }
+            if word.eq("Tavt") { return 4 }
+            if word.eq("Tayo") { return 4 }
+            if word.eq("Telu") { return 4 }
+            if word.eq("Term") { return 1 }
+            if word.eq("Tfng") { return 4 }
+            if word.eq("Tglg") { return 4 }
+            if word.eq("Thaa") { return 4 }
+            if word.eq("Thai") { return 4 }
+            if word.eq("Tibt") { return 4 }
+            if word.eq("Tirh") { return 4 }
+            if word.eq("Tnsa") { return 4 }
+            if word.eq("Todr") { return 4 }
+            if word.eq("Tols") { return 4 }
+            if word.eq("Toto") { return 4 }
+            if word.eq("Tutg") { return 4 }
+            0
+        }
+        1109 => {
+            if word.eq("Ugar") { return 4 }
+            0
+        }
+        1110 => {
+            if word.eq("Vaii") { return 4 }
+            if word.eq("Vith") { return 4 }
+            0
+        }
+        1111 => {
+            if word.eq("Wara") { return 4 }
+            if word.eq("Wcho") { return 4 }
+            0
+        }
+        1112 => {
+            if word.eq("XIDC") { return 1 }
+            if word.eq("XIDS") { return 1 }
+            if word.eq("Xpeo") { return 4 }
+            if word.eq("Xsux") { return 4 }
+            0
+        }
+        1113 => {
+            if word.eq("Yezi") { return 4 }
+            if word.eq("Yiii") { return 4 }
+            0
+        }
+        1114 => {
+            if word.eq("Zanb") { return 4 }
+            if word.eq("Zinh") { return 4 }
+            if word.eq("Zyyy") { return 4 }
+            if word.eq("Zzzz") { return 4 }
+            0
+        }
+        1345 => {
+            if word.eq("ASCII") { return 1 }
+            if word.eq("Adlam") { return 4 }
+            if word.eq("Alpha") { return 1 }
+            0
+        }
+        1346 => {
+            if word.eq("Bamum") { return 4 }
+            if word.eq("Batak") { return 4 }
+            if word.eq("Buhid") { return 4 }
+            0
+        }
+        1347 => {
+            if word.eq("CWKCF") { return 1 }
+            if word.eq("Cased") { return 1 }
+            0
+        }
+        1348 => {
+            if word.eq("Dogra") { return 4 }
+            0
+        }
+        1349 => {
+            if word.eq("EBase") { return 1 }
+            if word.eq("EComp") { return 1 }
+            if word.eq("EPres") { return 1 }
+            if word.eq("Emoji") { return 1 }
+            0
+        }
+        1351 => {
+            if word.eq("Garay") { return 4 }
+            if word.eq("Greek") { return 4 }
+            0
+        }
+        1355 => {
+            if word.eq("Khmer") { return 4 }
+            0
+        }
+        1356 => {
+            if word.eq("Latin") { return 4 }
+            if word.eq("Limbu") { return 4 }
+            if word.eq("Lower") { return 1 }
+            0
+        }
+        1358 => {
+            if word.eq("NChar") { return 1 }
+            if word.eq("Nushu") { return 4 }
+            0
+        }
+        1359 => {
+            if word.eq("Ogham") { return 4 }
+            if word.eq("Oriya") { return 4 }
+            if word.eq("Osage") { return 4 }
+            if word.eq("Other") { return 2 }
+            0
+        }
+        1361 => {
+            if word.eq("QMark") { return 1 }
+            0
+        }
+        1362 => {
+            if word.eq("Runic") { return 4 }
+            0
+        }
+        1363 => {
+            if word.eq("STerm") { return 1 }
+            0
+        }
+        1364 => {
+            if word.eq("Takri") { return 4 }
+            if word.eq("Tamil") { return 4 }
+            0
+        }
+        1365 => {
+            if word.eq("UIdeo") { return 1 }
+            if word.eq("Upper") { return 1 }
+            0
+        }
+        1379 => {
+            if word.eq("cntrl") { return 2 }
+            0
+        }
+        1380 => {
+            if word.eq("digit") { return 2 }
+            0
+        }
+        1392 => {
+            if word.eq("punct") { return 2 }
+            0
+        }
+        1395 => {
+            if word.eq("space") { return 1 }
+            0
+        }
+        1601 => {
+            if word.eq("Arabic") { return 4 }
+            0
+        }
+        1602 => {
+            if word.eq("Bidi_C") { return 1 }
+            if word.eq("Bidi_M") { return 1 }
+            if word.eq("Brahmi") { return 4 }
+            0
+        }
+        1603 => {
+            if word.eq("Carian") { return 4 }
+            if word.eq("Chakma") { return 4 }
+            if word.eq("Common") { return 4 }
+            if word.eq("Coptic") { return 4 }
+            0
+        }
+        1606 => {
+            if word.eq("Format") { return 2 }
+            0
+        }
+        1607 => {
+            if word.eq("Gothic") { return 4 }
+            if word.eq("Gr_Ext") { return 1 }
+            0
+        }
+        1608 => {
+            if word.eq("Hangul") { return 4 }
+            if word.eq("Hatran") { return 4 }
+            if word.eq("Hebrew") { return 4 }
+            0
+        }
+        1610 => {
+            if word.eq("Join_C") { return 1 }
+            0
+        }
+        1611 => {
+            if word.eq("Kaithi") { return 4 }
+            if word.eq("Khojki") { return 4 }
+            0
+        }
+        1612 => {
+            if word.eq("Lepcha") { return 4 }
+            if word.eq("Letter") { return 2 }
+            if word.eq("Lycian") { return 4 }
+            if word.eq("Lydian") { return 4 }
+            0
+        }
+        1614 => {
+            if word.eq("Number") { return 2 }
+            0
+        }
+        1616 => {
+            if word.eq("Pat_WS") { return 1 }
+            0
+        }
+        1618 => {
+            if word.eq("Rejang") { return 4 }
+            0
+        }
+        1619 => {
+            if word.eq("Symbol") { return 2 }
+            if word.eq("Syriac") { return 4 }
+            0
+        }
+        1620 => {
+            if word.eq("Tai_Le") { return 4 }
+            if word.eq("Tai_Yo") { return 4 }
+            if word.eq("Tangsa") { return 4 }
+            if word.eq("Tangut") { return 4 }
+            if word.eq("Telugu") { return 4 }
+            if word.eq("Thaana") { return 4 }
+            if word.eq("Todhri") { return 4 }
+            0
+        }
+        1623 => {
+            if word.eq("WSpace") { return 1 }
+            if word.eq("Wancho") { return 4 }
+            0
+        }
+        1625 => {
+            if word.eq("Yezidi") { return 4 }
+            0
+        }
+        1857 => {
+            if word.eq("Avestan") { return 4 }
+            0
+        }
+        1858 => {
+            if word.eq("Bengali") { return 4 }
+            if word.eq("Braille") { return 4 }
+            0
+        }
+        1859 => {
+            if word.eq("Control") { return 2 }
+            if word.eq("Cypriot") { return 4 }
+            0
+        }
+        1860 => {
+            if word.eq("Deseret") { return 4 }
+            0
+        }
+        1861 => {
+            if word.eq("Elbasan") { return 4 }
+            if word.eq("Elymaic") { return 4 }
+            if word.eq("ExtPict") { return 1 }
+            0
+        }
+        1863 => {
+            if word.eq("Gr_Base") { return 1 }
+            if word.eq("Grantha") { return 4 }
+            0
+        }
+        1864 => {
+            if word.eq("Hanunoo") { return 4 }
+            0
+        }
+        1867 => {
+            if word.eq("Kannada") { return 4 }
+            0
+        }
+        1869 => {
+            if word.eq("Makasar") { return 4 }
+            if word.eq("Mandaic") { return 4 }
+            if word.eq("Marchen") { return 4 }
+            if word.eq("Multani") { return 4 }
+            if word.eq("Myanmar") { return 4 }
+            0
+        }
+        1871 => {
+            if word.eq("Ol_Onal") { return 4 }
+            if word.eq("Osmanya") { return 4 }
+            0
+        }
+        1872 => {
+            if word.eq("Pat_Syn") { return 1 }
+            0
+        }
+        1874 => {
+            if word.eq("Radical") { return 1 }
+            0
+        }
+        1875 => {
+            if word.eq("Sharada") { return 4 }
+            if word.eq("Shavian") { return 4 }
+            if word.eq("Siddham") { return 4 }
+            if word.eq("Sidetic") { return 4 }
+            if word.eq("Sinhala") { return 4 }
+            if word.eq("Sogdian") { return 4 }
+            if word.eq("Soyombo") { return 4 }
+            if word.eq("Sunuwar") { return 4 }
+            0
+        }
+        1876 => {
+            if word.eq("Tagalog") { return 4 }
+            if word.eq("Tibetan") { return 4 }
+            if word.eq("Tirhuta") { return 4 }
+            0
+        }
+        1877 => {
+            if word.eq("Unknown") { return 4 }
+            0
+        }
+        2113 => {
+            if word.eq("Armenian") { return 4 }
+            if word.eq("Assigned") { return 1 }
+            0
+        }
+        2114 => {
+            if word.eq("Balinese") { return 4 }
+            if word.eq("Bopomofo") { return 4 }
+            if word.eq("Buginese") { return 4 }
+            0
+        }
+        2115 => {
+            if word.eq("Cherokee") { return 4 }
+            if word.eq("Cyrillic") { return 4 }
+            0
+        }
+        2116 => {
+            if word.eq("Duployan") { return 4 }
+            0
+        }
+        2117 => {
+            if word.eq("Ethiopic") { return 4 }
+            if word.eq("Extender") { return 1 }
+            0
+        }
+        2119 => {
+            if word.eq("Georgian") { return 4 }
+            if word.eq("Gujarati") { return 4 }
+            if word.eq("Gurmukhi") { return 4 }
+            0
+        }
+        2120 => {
+            if word.eq("Hiragana") { return 4 }
+            0
+        }
+        2121 => {
+            if word.eq("ID_Start") { return 1 }
+            0
+        }
+        2122 => {
+            if word.eq("Javanese") { return 4 }
+            0
+        }
+        2123 => {
+            if word.eq("Katakana") { return 4 }
+            if word.eq("Kayah_Li") { return 4 }
+            0
+        }
+        2124 => {
+            if word.eq("Linear_A") { return 4 }
+            if word.eq("Linear_B") { return 4 }
+            0
+        }
+        2125 => {
+            if word.eq("Mahajani") { return 4 }
+            0
+        }
+        2127 => {
+            if word.eq("Ol_Chiki") { return 4 }
+            0
+        }
+        2128 => {
+            if word.eq("Phags_Pa") { return 4 }
+            0
+        }
+        2132 => {
+            if word.eq("Tagbanwa") { return 4 }
+            if word.eq("Tai_Tham") { return 4 }
+            if word.eq("Tai_Viet") { return 4 }
+            if word.eq("Tifinagh") { return 4 }
+            0
+        }
+        2133 => {
+            if word.eq("Ugaritic") { return 4 }
+            0
+        }
+        2134 => {
+            if word.eq("Vithkuqi") { return 4 }
+            0
+        }
+        2370 => {
+            if word.eq("Bassa_Vah") { return 4 }
+            if word.eq("Bhaiksuki") { return 4 }
+            0
+        }
+        2371 => {
+            if word.eq("Cuneiform") { return 4 }
+            0
+        }
+        2372 => {
+            if word.eq("Diacritic") { return 1 }
+            0
+        }
+        2376 => {
+            if word.eq("Hex_Digit") { return 1 }
+            0
+        }
+        2377 => {
+            if word.eq("Inherited") { return 4 }
+            0
+        }
+        2379 => {
+            if word.eq("Khudawadi") { return 4 }
+            if word.eq("Kirat_Rai") { return 4 }
+            0
+        }
+        2380 => {
+            if word.eq("Lowercase") { return 1 }
+            0
+        }
+        2381 => {
+            if word.eq("Malayalam") { return 4 }
+            if word.eq("Mongolian") { return 4 }
+            0
+        }
+        2382 => {
+            if word.eq("Nabataean") { return 4 }
+            0
+        }
+        2384 => {
+            if word.eq("Palmyrene") { return 4 }
+            0
+        }
+        2386 => {
+            if word.eq("RGI_Emoji") { return 8 }
+            0
+        }
+        2387 => {
+            if word.eq("Samaritan") { return 4 }
+            if word.eq("Separator") { return 2 }
+            if word.eq("Sundanese") { return 4 }
+            if word.eq("Surrogate") { return 2 }
+            0
+        }
+        2389 => {
+            if word.eq("Uppercase") { return 1 }
+            0
+        }
+        2392 => {
+            if word.eq("XID_Start") { return 1 }
+            0
+        }
+        2625 => {
+            if word.eq("Alphabetic") { return 1 }
+            0
+        }
+        2626 => {
+            if word.eq("Beria_Erfe") { return 4 }
+            0
+        }
+        2627 => {
+            if word.eq("Chorasmian") { return 4 }
+            0
+        }
+        2628 => {
+            if word.eq("Deprecated") { return 1 }
+            if word.eq("Devanagari") { return 4 }
+            0
+        }
+        2631 => {
+            if word.eq("Glagolitic") { return 4 }
+            0
+        }
+        2635 => {
+            if word.eq("Kharoshthi") { return 4 }
+            0
+        }
+        2637 => {
+            if word.eq("Manichaean") { return 4 }
+            0
+        }
+        2639 => {
+            if word.eq("Old_Italic") { return 4 }
+            if word.eq("Old_Permic") { return 4 }
+            if word.eq("Old_Turkic") { return 4 }
+            if word.eq("Old_Uyghur") { return 4 }
+            0
+        }
+        2640 => {
+            if word.eq("Phoenician") { return 4 }
+            0
+        }
+        2643 => {
+            if word.eq("Saurashtra") { return 4 }
+            0
+        }
+        2645 => {
+            if word.eq("Unassigned") { return 2 }
+            0
+        }
+        2882 => {
+            if word.eq("Basic_Emoji") { return 8 }
+            0
+        }
+        2884 => {
+            if word.eq("Dives_Akuru") { return 4 }
+            0
+        }
+        2889 => {
+            if word.eq("ID_Continue") { return 1 }
+            if word.eq("Ideographic") { return 1 }
+            0
+        }
+        2893 => {
+            if word.eq("Math_Symbol") { return 2 }
+            if word.eq("Medefaidrin") { return 4 }
+            0
+        }
+        2894 => {
+            if word.eq("Nag_Mundari") { return 4 }
+            if word.eq("Nandinagari") { return 4 }
+            if word.eq("New_Tai_Lue") { return 4 }
+            0
+        }
+        2895 => {
+            if word.eq("Old_Persian") { return 4 }
+            if word.eq("Old_Sogdian") { return 4 }
+            0
+        }
+        2896 => {
+            if word.eq("Pau_Cin_Hau") { return 4 }
+            if word.eq("Private_Use") { return 2 }
+            if word.eq("Punctuation") { return 2 }
+            0
+        }
+        2899 => {
+            if word.eq("SignWriting") { return 4 }
+            if word.eq("Soft_Dotted") { return 1 }
+            0
+        }
+        2900 => {
+            if word.eq("Tolong_Siki") { return 4 }
+            0
+        }
+        2903 => {
+            if word.eq("Warang_Citi") { return 4 }
+            if word.eq("White_Space") { return 1 }
+            0
+        }
+        3138 => {
+            if word.eq("Bidi_Control") { return 1 }
+            0
+        }
+        3139 => {
+            if word.eq("Cased_Letter") { return 2 }
+            if word.eq("Cypro_Minoan") { return 4 }
+            0
+        }
+        3143 => {
+            if word.eq("Gurung_Khema") { return 4 }
+            0
+        }
+        3146 => {
+            if word.eq("Join_Control") { return 1 }
+            0
+        }
+        3149 => {
+            if word.eq("Meetei_Mayek") { return 4 }
+            0
+        }
+        3151 => {
+            if word.eq("Other_Letter") { return 2 }
+            if word.eq("Other_Number") { return 2 }
+            if word.eq("Other_Symbol") { return 2 }
+            0
+        }
+        3152 => {
+            if word.eq("Pahawh_Hmong") { return 4 }
+            0
+        }
+        3155 => {
+            if word.eq("Sora_Sompeng") { return 4 }
+            if word.eq("Spacing_Mark") { return 2 }
+            if word.eq("Syloti_Nagri") { return 4 }
+            0
+        }
+        3160 => {
+            if word.eq("XID_Continue") { return 1 }
+            0
+        }
+        3394 => {
+            if word.eq("Bidi_Mirrored") { return 1 }
+            0
+        }
+        3399 => {
+            if word.eq("Grapheme_Base") { return 1 }
+            if word.eq("Gunjala_Gondi") { return 4 }
+            0
+        }
+        3404 => {
+            if word.eq("Letter_Number") { return 2 }
+            0
+        }
+        3405 => {
+            if word.eq("Masaram_Gondi") { return 4 }
+            if word.eq("Mende_Kikakui") { return 4 }
+            0
+        }
+        3407 => {
+            if word.eq("Old_Hungarian") { return 4 }
+            0
+        }
+        3412 => {
+            if word.eq("Tulu_Tigalari") { return 4 }
+            0
+        }
+        3651 => {
+            if word.eq("Case_Ignorable") { return 1 }
+            if word.eq("Combining_Mark") { return 2 }
+            0
+        }
+        3652 => {
+            if word.eq("Decimal_Number") { return 2 }
+            0
+        }
+        3653 => {
+            if word.eq("Emoji_Modifier") { return 1 }
+            if word.eq("Enclosing_Mark") { return 2 }
+            0
+        }
+        3660 => {
+            if word.eq("Line_Separator") { return 2 }
+            0
+        }
+        3664 => {
+            if word.eq("Pattern_Syntax") { return 1 }
+            0
+        }
+        3665 => {
+            if word.eq("Quotation_Mark") { return 1 }
+            0
+        }
+        3905 => {
+            if word.eq("ASCII_Hex_Digit") { return 1 }
+            0
+        }
+        3907 => {
+            if word.eq("Currency_Symbol") { return 2 }
+            0
+        }
+        3909 => {
+            if word.eq("Emoji_Component") { return 1 }
+            0
+        }
+        3911 => {
+            if word.eq("Grapheme_Extend") { return 1 }
+            0
+        }
+        3912 => {
+            if word.eq("Hanifi_Rohingya") { return 4 }
+            0
+        }
+        3917 => {
+            if word.eq("Modifier_Letter") { return 2 }
+            if word.eq("Modifier_Symbol") { return 2 }
+            0
+        }
+        3918 => {
+            if word.eq("Nonspacing_Mark") { return 2 }
+            0
+        }
+        3920 => {
+            if word.eq("Psalter_Pahlavi") { return 4 }
+            0
+        }
+        3923 => {
+            if word.eq("Space_Separator") { return 2 }
+            0
+        }
+        4164 => {
+            if word.eq("Dash_Punctuation") { return 2 }
+            0
+        }
+        4169 => {
+            if word.eq("Imperial_Aramaic") { return 4 }
+            0
+        }
+        4172 => {
+            if word.eq("Lowercase_Letter") { return 2 }
+            0
+        }
+        4173 => {
+            if word.eq("Meroitic_Cursive") { return 4 }
+            0
+        }
+        4175 => {
+            if word.eq("Open_Punctuation") { return 2 }
+            0
+        }
+        4180 => {
+            if word.eq("Titlecase_Letter") { return 2 }
+            0
+        }
+        4181 => {
+            if word.eq("Uppercase_Letter") { return 2 }
+            0
+        }
+        4186 => {
+            if word.eq("Zanabazar_Square") { return 4 }
+            0
+        }
+        4419 => {
+            if word.eq("Close_Punctuation") { return 2 }
+            0
+        }
+        4422 => {
+            if word.eq("Final_Punctuation") { return 2 }
+            0
+        }
+        4431 => {
+            if word.eq("Old_North_Arabian") { return 4 }
+            if word.eq("Old_South_Arabian") { return 4 }
+            if word.eq("Other_Punctuation") { return 2 }
+            0
+        }
+        4435 => {
+            if word.eq("Sentence_Terminal") { return 1 }
+            0
+        }
+        4437 => {
+            if word.eq("Unified_Ideograph") { return 1 }
+            0
+        }
+        4675 => {
+            if word.eq("Caucasian_Albanian") { return 4 }
+            0
+        }
+        4677 => {
+            if word.eq("Emoji_Presentation") { return 1 }
+            0
+        }
+        4690 => {
+            if word.eq("Regional_Indicator") { return 1 }
+            0
+        }
+        4694 => {
+            if word.eq("Variation_Selector") { return 1 }
+            0
+        }
+        4931 => {
+            if word.eq("Canadian_Aboriginal") { return 4 }
+            0
+        }
+        4933 => {
+            if word.eq("Emoji_Modifier_Base") { return 1 }
+            0
+        }
+        4937 => {
+            if word.eq("IDS_Binary_Operator") { return 1 }
+            if word.eq("Initial_Punctuation") { return 2 }
+            0
+        }
+        4939 => {
+            if word.eq("Khitan_Small_Script") { return 4 }
+            0
+        }
+        4944 => {
+            if word.eq("Paragraph_Separator") { return 2 }
+            if word.eq("Pattern_White_Space") { return 1 }
+            0
+        }
+        5189 => {
+            if word.eq("Egyptian_Hieroglyphs") { return 4 }
+            0
+        }
+        5193 => {
+            if word.eq("IDS_Trinary_Operator") { return 1 }
+            0
+        }
+        5195 => {
+            if word.eq("Katakana_Or_Hiragana") { return 4 }
+            0
+        }
+        5197 => {
+            if word.eq("Meroitic_Hieroglyphs") { return 4 }
+            0
+        }
+        5204 => {
+            if word.eq("Terminal_Punctuation") { return 1 }
+            0
+        }
+        5441 => {
+            if word.eq("Anatolian_Hieroglyphs") { return 4 }
+            0
+        }
+        5443 => {
+            if word.eq("Connector_Punctuation") { return 2 }
+            0
+        }
+        5445 => {
+            if word.eq("Emoji_Keycap_Sequence") { return 8 }
+            if word.eq("Extended_Pictographic") { return 1 }
+            0
+        }
+        5449 => {
+            if word.eq("Inscriptional_Pahlavi") { return 4 }
+            0
+        }
+        5705 => {
+            if word.eq("Inscriptional_Parthian") { return 4 }
+            0
+        }
+        5710 => {
+            if word.eq("Nyiakeng_Puachue_Hmong") { return 4 }
+            0
+        }
+        5714 => {
+            if word.eq("RGI_Emoji_Tag_Sequence") { return 8 }
+            if word.eq("RGI_Emoji_ZWJ_Sequence") { return 8 }
+            0
+        }
+        5955 => {
+            if word.eq("Changes_When_Casefolded") { return 1 }
+            if word.eq("Changes_When_Casemapped") { return 1 }
+            if word.eq("Changes_When_Lowercased") { return 1 }
+            if word.eq("Changes_When_Titlecased") { return 1 }
+            if word.eq("Changes_When_Uppercased") { return 1 }
+            0
+        }
+        5964 => {
+            if word.eq("Logical_Order_Exception") { return 1 }
+            0
+        }
+        5966 => {
+            if word.eq("Noncharacter_Code_Point") { return 1 }
+            0
+        }
+        5970 => {
+            if word.eq("RGI_Emoji_Flag_Sequence") { return 8 }
+            0
+        }
+        6994 => {
+            if word.eq("RGI_Emoji_Modifier_Sequence") { return 8 }
+            0
+        }
+        7235 => {
+            if word.eq("Changes_When_NFKC_Casefolded") { return 1 }
+            0
+        }
+        7236 => {
+            if word.eq("Default_Ignorable_Code_Point") { return 1 }
+            0
+        }
+        _ => 0
+    }
+}

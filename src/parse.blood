@@ -1,0 +1,210 @@
+namespace globin
+
+@overflow(wrap)
+priv fn horizontal(src: [u8], from: u32, to: u32) -> bool {
+    let i = from.to_u64()
+    while i < to.to_u64() {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == 11 || c == 12 { i += 1; continue }
+        if c < 0xc0 { return false }
+        let cp = scalar(src,i)
+        if !white_unicode(cp) || cp == 0x2028 || cp == 0x2029 { return false }
+        i += width(c)
+    }
+    true
+}
+
+// Descend in reverse source order. Each edge is crossed at most twice.
+// Any complete subtree outside the current comment is skipped in one step.
+// Only the enclosing path is stored, with no per-node attachment index.
+@overflow(wrap)
+priv fn attach_comments(mut t: Tree, src: [u8]) {
+    if t.comments.is_empty() { return }
+    let parents: Vec<u32> = []
+    let id = t.root()
+    let first = t.nodes[id.to_u64()].first
+    let floor = t.nodes[id.to_u64()].start
+    let cursor = id
+    let right = NO_OWNER
+    let i = t.comments.len()
+    while i > 0 {
+        i -= 1
+        let c = t.comments[i]
+        if c.kind == C_HASHBANG { t.comments[i].owner = t.root(); continue }
+        while c.start < floor && !parents.is_empty() {
+            right = id
+            cursor = first
+            id = parents.pop() ?? t.root()
+            first = t.nodes[id.to_u64()].first
+            floor = t.nodes[id.to_u64()].start
+        }
+        while cursor > first {
+            let prev = cursor-1
+            let n = t.nodes[prev.to_u64()]
+            if n.end <= c.start { break }
+            if c.start >= n.start && c.end <= n.end {
+                parents.push(id)
+                id = prev
+                cursor = prev
+                first = n.first
+                floor = n.start
+                right = NO_OWNER
+            } else {
+                right = prev
+                cursor = n.first
+            }
+        }
+        let owner = if right == NO_OWNER { id } else { right }
+        let trailing = false
+        if cursor > first {
+            let end = t.nodes[(cursor-1).to_u64()].end
+            if (i == 0 || t.comments[i-1].end <= end) && horizontal(src,end,c.start) { owner = cursor-1; trailing = true }
+        }
+        t.comments[i].owner = owner
+        if trailing {
+            // Adjacent comments can continue this same left owner up to
+            // the first actual line break. Only the first comment in a
+            // trailing group reaches this loop.
+            let j = i+1
+            while j < t.comments.len() {
+                let before = t.comments[j-1]
+                let after = t.comments[j]
+                if !horizontal(src,before.end,after.start) ||
+                    find_line(src[0..before.end.to_u64()],before.start.to_u64()) != before.end.to_u64() { break }
+                t.comments[j].owner = owner
+                j += 1
+            }
+        }
+    }
+}
+
+pub fn first_child(t: Tree, next: [u32], id: u32) -> u32 {
+    if t.nodes[id.to_u64()].first == id { NO_OWNER } else { next[id.to_u64() - 1] }
+}
+
+// Recovery can insert an empty missing node after trivia that lies outside a
+// production's last consumed token. Repair only damaged results, in two linear
+// sweeps. First enclose each child, then clip to its parent's recovered bounds.
+@cold
+priv fn recover_spans(mut tree: Tree) {
+    let count = tree.nodes.len()
+    // Never expand the program. Its fixed input bounds are the final
+    // ceiling for nodes left on a failed production's unwind path.
+    for i in 0..count-1 {
+        let n = tree.nodes[i]
+        if n.first.to_u64() == i { continue }
+        let b = tree.nodes[i-1].end
+        if b > n.end { tree.nodes[i].end = b }
+    }
+    let j = count
+    while j > 0 {
+        j -= 1
+        let n = tree.nodes[j]
+        let i = j
+        let end = n.end
+        while i > n.first.to_u64() {
+            i -= 1
+            let child = tree.nodes[i]
+            let begin = if child.start > end { end } else if child.start < n.start { n.start } else { child.start }
+            let finish = if child.end > end { end } else if child.end < begin { begin } else { child.end }
+            if begin != child.start || finish != child.end {
+                tree.nodes[i].start = begin
+                tree.nodes[i].end = finish
+            }
+            end = begin
+            i = child.first.to_u64()
+        }
+    }
+}
+
+priv fn parse_validated(s: [u8], options: Options, move storage: Tree) -> Tree {
+    let p = new_parser(s, options, move storage)
+    if !p.out.stopped {
+        bump(mut p)
+        let count = body(mut p,true,true,true)
+        p.out.statements = count
+    }
+    if p.restart { return heap_parse(s,options,move p.out) }
+    finish_parse(s,move p)
+}
+
+@inline(never)
+priv fn heap_parse(s: [u8], options: Options, move storage: Tree) -> Tree {
+    let p = new_parser(s,options,move storage)
+    p.out.heap = true
+    if !p.out.stopped {
+        pair_index(mut p)
+        bump(mut p)
+        let count = heap_body(mut p)
+        if p.restart || p.discover {
+            // A discovery pass may retain temporary heads to expose the
+            // suffixes of enclosing lists. Keep just their role bits. Reset
+            // all syntax, diagnostics, parsing context and comments.
+            let roles = move p.negative
+            p = new_parser(s,options,move p.out)
+            p.out.heap = true
+            p.ordinary_first = true
+            p.negative = move roles
+            for j in 0..p.negative.len() { p.negative[j] &= NON_ARROW | PREFER_PARAMS | NON_RETURN }
+            bump(mut p)
+            count = heap_body(mut p)
+        }
+        p.out.statements = count
+    }
+    finish_parse(s,move p)
+}
+
+priv fn check_cover(mut p: Parser) {
+    // A shorthand default becomes legal only when reparsed as a pattern.
+    for i in 0..p.cover.len() {
+        let index = p.cover[i]
+        let item = p.out.nodes[index.to_u64()]
+        if item.kind() == N_ARROW && item.has(F_INVALID) {
+            problem(mut p,D_EXPECTED,item.end.to_u64(),item.end.to_u64(),T_ARROW)
+        }
+        if item.kind() == N_PROPERTY { problem(mut p,D_PATTERN,item.start.to_u64(),item.end.to_u64(),0) }
+    }
+}
+
+priv fn finish_parse(s: [u8], move p: Parser) -> Tree {
+    check_cover(mut p)
+    let size = if p.src.len() <= MAX_SOURCE { p.src.len() } else { 0 }
+    put(mut p,0,0,size,N_PROGRAM)
+    if !p.out.diagnostics.is_empty() && p.options.max_errors >= 64 && !p.restart &&
+        (p.out.stopped || stranded(p.out,p.options.max_errors,size)) {
+        let options = p.options
+        let partial = finish_tree(move p)
+        return rescue(s,options,move partial)
+    }
+    finish_tree(move p)
+}
+
+priv fn finish_tree(move p: Parser) -> Tree {
+    if !p.out.diagnostics.is_empty() { trim_errors(mut p); recover_spans(mut p.out) }
+    else if p.options.check {
+        if p.ts { check_directives(mut p) }
+        let schedule = actions(p.out)
+        if !p.out.stopped { check_regexes(mut p,schedule.view_of()) }
+        if p.ts && !p.out.stopped { ts_sparse(mut p,schedule.view_of()) }
+        if !p.out.stopped { check_scopes(mut p,schedule.view_of()) }
+    }
+    if p.options.attach { attach_comments(mut p.out,p.src) }
+    move p.out
+}
+
+/// Parse a Blood string, transferring a previous result for allocation reuse.
+pub fn parse_text(s: str, options: Options, move storage: Tree) -> Tree {
+    parse_validated(s,options,move storage)
+}
+/// Parse bytes with UTF-8 validation. Diagnostics describe any partial recovery.
+pub fn parse_bytes(s: [u8], options: Options, move storage: Tree) -> Tree {
+    if s.len() > MAX_SOURCE { return parse_validated(s,options,move storage) }
+    if !s.is_valid_utf8() {
+        let tree = Tree { stopped: true }
+        tree.nodes.push(Node { start: 0, end: 0, first: 0, tag: N_PROGRAM })
+        tree.diagnostics.push(Diagnostic { start: 0, end: 0, code: D_UTF8 })
+        return tree
+    }
+    parse_validated(s,options,move storage)
+}
+pub fn parse(s: str, options: Options) -> Tree { parse_text(s,options,Tree {}) }

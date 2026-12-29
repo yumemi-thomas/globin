@@ -1,0 +1,176 @@
+namespace globin
+
+// The old range contains at least one complete statement and one node.
+// An unchanged suffix record is either a later node or an ancestor. In
+// either case its end moves. Only later nodes move their start and first.
+@derive(Copy)
+priv struct Shift {
+    cut: u32
+    limit: u32
+    bytes: u32
+    nodes: u32
+    far: u32
+    debt: u32
+}
+
+@inline(always) @overflow(wrap)
+priv fn vector_shift(n: Node, d: Shift) -> Node {
+    let v = std.simd.u32x4.from_array([n.start,n.end,n.first,n.tag])
+    let limit = std.simd.u32x4.from_array([d.cut,0,d.limit,0])
+    let delta = std.simd.u32x4.from_array([d.bytes,d.bytes,d.nodes,0])
+    let r = std.simd.u32x4.select(v >= limit,v+delta,v).to_array()
+    Node {start:r[0],end:r[1],first:r[2],tag:r[3]}
+}
+@inline(always) @overflow(wrap)
+priv fn scalar_shift(n: Node, d: Shift) -> Node {
+    Node {start:if n.start >= d.cut { n.start+d.bytes } else { n.start },
+        end:n.end+d.bytes,first:if n.first >= d.limit { n.first+d.nodes } else { n.first },tag:n.tag}
+}
+
+@inline(never) @overflow(wrap)
+priv fn shift_nodes(mut rows: Vec<Node>, at: u64, cut: u64, d: Shift, scalar: bool) {
+    if d.bytes == 0 && d.nodes == 0 { return }
+    let n = rows.len()
+    if at > cut {
+        // Moving right must proceed backwards. No second copy of the tree.
+        let extra = at-cut
+        rows.reserve(extra)
+        let fill = rows[n-1]
+        for _ in 0..extra { rows.push(fill) }
+        let i = n
+        if scalar {
+            while i > cut {
+                i -= 1
+                let x = scalar_shift(rows[i],d)
+                rows[i+extra] = x
+            }
+        } else {
+            while i > cut {
+                i -= 1
+                let x = vector_shift(rows[i],d)
+                rows[i+extra] = x
+            }
+        }
+    } else {
+        let fewer = cut-at
+        if scalar {
+            for i in cut..n {
+                let x = scalar_shift(rows[i],d)
+                rows[i-fewer] = x
+            }
+        } else {
+            for i in cut..n {
+                let x = vector_shift(rows[i],d)
+                rows[i-fewer] = x
+            }
+        }
+        rows.truncate(n-fewer)
+    }
+}
+
+priv fn comment_index(rows: [Comment], offset: u32) -> u64 {
+    let i: u64 = 0
+    let j = rows.len()
+    while i < j {
+        let mid = (i+j)/2
+        if rows[mid].start < offset { i = mid+1 } else { j = mid }
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn splice_comments(mut rows: Vec<Comment>, piece: [Comment], begin: u32, until: u32, d: Shift) {
+    let start = comment_index(rows.view_of(),begin)
+    let old_end = comment_index(rows.view_of(),until)
+    let new_end = start+piece.len()
+    let n = rows.len()
+    if new_end > old_end {
+        let extra = new_end-old_end
+        rows.reserve(extra)
+        for i in 0..extra { rows.push(piece[i]) }
+        let j = n
+        while j > old_end {
+            j -= 1
+            let x = rows[j]
+            rows[j+extra] = Comment {start:x.start+d.bytes,end:x.end+d.bytes,kind:x.kind}
+        }
+    } else if old_end != new_end || d.bytes != 0 {
+        let removed = old_end-new_end
+        for j in old_end..n {
+            let x = rows[j]
+            rows[j-removed] = Comment {start:x.start+d.bytes,end:x.end+d.bytes,kind:x.kind}
+        }
+        rows.truncate(n-removed)
+    }
+    for j in 0..piece.len() { rows[start+j] = piece[j] }
+}
+
+@inline(always) @overflow(wrap)
+priv fn shift_anchor(a: Anchor, d: Shift) -> Anchor {
+    let r = a
+    r.id += d.nodes
+    if r.from >= d.cut {
+        r.from += d.bytes
+        if r.reach >= d.cut { r.reach += d.bytes }
+        if d.far > r.reach && d.far > r.from { r.reach = d.far }
+    } else {
+        // A surviving statement after the replaced nodes whose start is
+        // before their end must contain them. Repair its inclusive cost.
+        r.debt += d.debt
+    }
+    r
+}
+@overflow(wrap)
+priv fn splice_anchors(mut rows: Vec<Anchor>, piece: [Anchor], w: Window, d: Shift) {
+    let start = anchor_index(rows.view_of(),w.first)
+    let old_end = anchor_index(rows.view_of(),w.limit)
+    let new_end = start+piece.len()
+    let n = rows.len()
+    if new_end > old_end {
+        let extra = new_end-old_end
+        rows.reserve(extra)
+        for i in 0..extra { rows.push(piece[i]) }
+        let j = n
+        while j > old_end {
+            j -= 1
+            let x = shift_anchor(rows[j],d)
+            rows[j+extra] = x
+        }
+    } else if old_end != new_end || d.bytes != 0 || d.nodes != 0 || d.far > d.cut || d.debt != 0 {
+        let removed = old_end-new_end
+        for j in old_end..n {
+            let x = shift_anchor(rows[j],d)
+            rows[j-removed] = x
+        }
+        rows.truncate(n-removed)
+    }
+    for j in 0..piece.len() {
+        let x = piece[j]
+        x.id += w.first
+        rows[start+j] = x
+    }
+}
+
+@overflow(wrap)
+priv fn stitch(mut old: Session, p: Parser, w: Window, edit: Edit, scalar: bool) {
+    let piece = p.out
+    let start = w.first.to_u64()
+    let end = start + piece.nodes.len()
+    let d = Shift {cut:w.cut,limit:w.limit,bytes:edit.after-edit.before,
+        nodes:end.to_u32()-w.limit,far:p.far.to_u32(),debt:p.debt.to_u32()-w.debt.to_u32()}
+    let moved = if d.nodes != 0 || d.bytes != 0 { old.tree.nodes.len().to_u32()-w.limit } else { 0u32 }
+    shift_nodes(mut old.tree.nodes,end,w.limit.to_u64(),d,scalar)
+    for i in 0..piece.nodes.len() {
+        let n = piece.nodes[i]
+        n.first += w.first
+        old.tree.nodes[start+i] = n
+    }
+    splice_comments(mut old.tree.comments,piece.comments.view_of(),w.begin,p.at-d.bytes,d)
+    splice_anchors(mut old.anchors,p.anchors.view_of(),w,d)
+    if (w.seed.state & A_PROGRAM) != 0 {
+        old.tree.statements = old.tree.statements-w.count+piece.statements
+    }
+    old.debt = old.debt-w.debt+p.debt
+    old.update = Update {kind:.Splice,start:w.begin,end:w.cut+d.bytes,removed:w.limit-w.first,
+        inserted:piece.nodes.len().to_u32(),repaired:moved}
+}

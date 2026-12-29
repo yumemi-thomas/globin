@@ -1,0 +1,154 @@
+namespace globin
+
+test "table lookups" {
+    assert keyword("const",0,5) == T_CONST
+    assert keyword("constx",0,6) == T_ID
+    assert keyword("as",0,2) == T_AS
+    assert unicode_class(0x3042) == 3
+    assert unicode_class(0x200d) == 1
+    assert entity_name("amp") == 38
+    let n = Node { start: 1, end: 2, tag: N_CALL, first: 0 }
+    assert n.kind() == N_CALL
+    assert n.raw("123").eq("2")
+    let tree = Tree { nodes: [n,n] }
+    let ids: Vec<u32> = []
+    tree.children(1, mut ids)
+    assert ids.len() == 1
+    assert tree.sibling_index().len() == 2
+}
+test "reuse and rewind" {
+    let p = new_parser("hello world", Options {}, Tree {})
+    let m = mark(p)
+    leaf(mut p, 0, 5, N_IDENTIFIER)
+    assert last(p).kind() == N_IDENTIFIER
+    rewind(mut p, m)
+    assert next_id(p) == 0
+    assert name_part('7')
+    assert !name_part(' ')
+    assert name_part('$')
+    assert !decimal('.')
+}
+test "escape and Unicode" {
+    let i: u64 = 0
+    assert escaped("u{1F414}", mut i, true) == 0x1f414
+    let b = std.bytes.Bytes.new()
+    encode(mut b,0x1f414)
+    assert b.view_of().eq("🐔")
+    assert valid_cp(scalar("界",0),true)
+    assert !valid_cp(0x110000,false)
+    assert white_unicode(0x3000)
+    assert line_unicode("\u{2028}",0)
+}
+test "ASCII masks and name tails" {
+    let s = std.bytes.Bytes.new()
+    for c in 0..256 { s.push_byte(c.to_u8()) }
+    for i in 0..241 {
+        let m = breaks16(s.view_of(), i)
+        for j in 0..16 { assert (((m >> j.to_u32()) & 1) == 0) == name_part((i+j).to_u8()) }
+    }
+    let p = new_parser("aReallyReallyLong_Name123_____ABCDδ42\\u0061//ok\n",Options {},Tree {})
+    assert name_token(mut p,0,true) == T_ID
+    assert p.src[p.end.to_u64()] == '/'
+    assert skip(mut p,p.end.to_u64()) == p.src.len()
+    assert p.lf
+    assert p.out.comments.len() == 1
+}
+test "scan operators numbers regex comments" {
+    let p = new_parser(" /* ok */ const x = 1_000.1e-1 + .5 ?? 2n; /[\\/]a+/dgi",Options {},Tree {})
+    let expected_kinds: [u32; 10] = [T_CONST,T_ID,'=',T_NUM,'+',T_NUM,T_COAL,T_BIG,';','/']
+    for k in expected_kinds {
+        bump(mut p)
+        assert p.k == k
+    }
+    regexp(mut p)
+    assert p.out.ok()
+    assert p.k == T_EOF
+    assert p.out.comments.len() == 1
+    let f = new_parser("0x 1__2 1e .0n '' '\\u{110000}'",Options {},Tree {})
+    bump(mut f)
+    while f.k != T_EOF { bump(mut f) }
+    assert f.out.diagnostics.len() == 5
+}
+test "expression constructions" {
+    let cases: Vec<str> = ["foo.x?.[3](a,b,c)", "x => x + 2", "(x:T):T => x",
+        "async <T,>(a:T) => <A<T> text='hi'>{a}</A>", "a.b(c, ...d)", "c ? x : y",
+        "new A<U<V>>(1)", "async function f() {}", "class extends C { #a: A; get b() {} }",
+        "<><A /><B foo={x+y}>Hi&amp;</B></>", "[,,x,]", "({ a: 123, x, async *it() {} })"]
+    for text in cases {
+        let p = new_parser(text,Options {language:.Tsx},Tree {})
+        bump(mut p)
+        expr(mut p,ASSIGN)
+        if !p.out.ok() || p.k != T_EOF { dbg(text.clone()); dbg(p.at.to_u64()); dbg(p.k) }
+        assert p.out.ok()
+        assert p.k == T_EOF
+        assert last(p).first == 0
+    }
+}
+test "parse programs" {
+    let cases: Vec<str> = [
+        "import def, { type Foo, bar as y } from 'lib'; export const z = y?.(def) ?? 1;",
+        "class X<T> extends B<T> { #v!: T; static {} get x() { return this.#v } }",
+        "for (let x of [1,2]) if (x) continue; else break;",
+        "interface A<T> extends B<T> { x?: T; [k: string]:T; m<U>(a: U): U; }",
+        "export function F<T extends string>(x:T) { return <div className='x'>{x}</div> }",
+        "type U<T> = { -readonly [K in keyof T as K]-?: T[K] extends infer V ? V : never }",
+        "const r = /a[b/]c/g; /* end */ export default /[\\]]/.test(']');",
+        "function* g(a){ yield* a; try {x()} catch(e) { throw e } finally { y() } }"
+    ]
+    let tree = Tree {}
+    for s in cases {
+        tree = parse_text(s,Options { language: .Tsx, attach: true },move tree)
+        if !tree.ok() { dbg(s.clone()); dbg(tree.diagnostics[0].start); dbg(tree.diagnostics[0].code) }
+        assert tree.ok()
+        let root = tree.nodes[tree.root().to_u64()]
+        assert root.first == 0 && root.end.to_u64() == s.len()
+    }
+    let bad_utf8: [u8;1] = [255]
+    assert !parse_bytes(bad_utf8[0..1], Options {}, Tree {}).ok()
+}
+test "cook exact values" {
+    let s = "['a\\x2f\\uD83D\\uDC14', 1_234.5, 0b1010, 0x20000000000001, 0x20000000000003, /[/]/g]"
+    let tree = parse(s,Options {})
+    assert tree.ok()
+    assert (tree.nodes[0].text(s) ?? "") == "a/🐔"
+    assert (tree.nodes[1].number(s) ?? 0.0) == 1234.5
+    assert (tree.nodes[2].number(s) ?? 0.0) == 10.0
+    assert (tree.nodes[3].number(s) ?? 0.0) == 9007199254740992.0
+    assert (tree.nodes[4].number(s) ?? 0.0) == 9007199254740996.0
+    assert tree.nodes[5].regexp_pattern(s).eq("[/]")
+}
+test "infer constraints and ambient parameters" {
+    let input = "type Unbox<X> = X extends infer T extends string ? T : never; declare function f(...arguments: any[]): number;"
+    assert parse(input,Options {language: .Dts}).ok()
+    assert !parse("function f(arguments) {}",Options {}).ok()
+}
+test "optional early errors" {
+    let options = Options {check:true}
+    let bad: Vec<str> = ["let x;var x;", "function f(x,x){}", "export {missing}", "class A { f(){return this.#x} }",
+        "export const a=1; export {a}", "const x={__proto__:1,'__proto__':2}", "const f=(x=1)=>{'use strict';}"]
+    for text in bad {
+        let t = parse(text,options)
+        if t.ok() { dbg(text.clone()) }
+        assert !t.ok()
+    }
+    let good: Vec<str> = ["function f(x){var x;{let x=1}}", "export {a};let a=1", "class X { m(){return this.#foo} #foo; }"]
+    for text in good { assert parse(text,options).ok() }
+}
+test "short, mixed and trailing indentation" {
+    let gaps: Vec<str> = ["\t", " \t", "\t  \t", "\n\t", "\r\n\t", "\t/*t*/\t", "\r\t\t\t", "\t\n\t "]
+    for gap in gaps {
+        for extra in 0..20 {
+            let text = gap.clone()
+            text.push("\t".repeat(extra))
+            let start = text.len()
+            text.push("let longName = 1;")
+            text.push(gap)
+            text.push("\t".repeat(21-extra))
+            let t = parse(text,Options {})
+            assert t.ok()
+            assert t.nodes[0].start.to_u64() == start+4
+            text.push(")")
+            assert !parse(text,Options {}).ok()
+        }
+    }
+}

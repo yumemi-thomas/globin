@@ -1,0 +1,259 @@
+namespace globin
+
+/// Half-open byte ranges [start,before) in the previous source and
+/// [start,after) in the current source. The unchanged text must be identical.
+@derive(Copy, Eq)
+pub struct Edit { pub start: u32, pub before: u32, pub after: u32 }
+
+@derive(Copy, Eq)
+pub enum UpdateKind {
+    Initial, Splice, Same, Small, InvalidRange, PriorErrors, Heap, Context, Budget, Resync, Diagnostics
+}
+@derive(Copy, Eq)
+pub struct Update {
+    pub kind: UpdateKind = .Initial
+    pub start: u32 = 0
+    pub end: u32 = 0
+    pub removed: u32 = 0
+    pub inserted: u32 = 0
+    pub repaired: u32 = 0
+}
+@derive(Copy, Eq)
+priv struct Policy {
+    minimum: u64 = 256
+    top: bool = false
+    scalar: bool = false
+    fraction: u64 = 4
+}
+
+priv struct Session {
+    tree: Tree = Tree {}
+    anchors: Vec<Anchor> = []
+    debt: u64 = 0
+    update: Update = Update {}
+    scratch: Tree = Tree {}
+    spare: Vec<Anchor> = []
+}
+
+@derive(Copy)
+priv struct Window {
+    begin: u32
+    cut: u32
+    first: u32
+    limit: u32
+    count: u32
+    debt: u64
+    seed: Anchor
+}
+
+priv fn anchor_index(index: [Anchor], id: u32) -> u64 {
+    let i: u64 = 0
+    let j = index.len()
+    while i < j {
+        let k = (i+j)/2
+        if index[k].id < id { i = k+1 } else { j = k }
+    }
+    i
+}
+priv fn by_end(t: Tree, index: [Anchor], end: u32) -> u64 {
+    let i: u64 = 0
+    let j = index.len()
+    while i < j {
+        let k = (i+j)/2
+        if t.nodes[index[k].id.to_u64()].end < end { i = k+1 } else { j = k }
+    }
+    i
+}
+
+@inline(always)
+priv fn same_list(a: Anchor, b: Anchor) -> bool {
+    anchor_context(a) == anchor_context(b) && ((a.state ^ b.state) & (A_PROGRAM | A_DEPTH)) == 0
+}
+
+// The old interval always consists of one or more complete statements.
+// No edit can produce a zero-width splice point that aliases first-child IDs.
+priv fn window_at(t: Tree, index: [Anchor], at: u64, edit: Edit, quota: u64) -> Option<Window> {
+    let tail = index[at]
+    let right = t.nodes[tail.id.to_u64()]
+    if right.end < edit.before || right.end.to_u64() > edit.start.to_u64()+quota { return .None }
+    let head = tail
+    let debt = tail.debt.to_u64()
+    let count: u32 = 1
+    let previous = false
+    while head.from > edit.start || head.reach > edit.start || (!previous && (head.state & A_FIRST) == 0) {
+        if (head.state & A_FIRST) != 0 || head.id == 0 { return .None }
+        let n = t.nodes[head.id.to_u64()]
+        if n.first == 0 { return .None }
+        let i = anchor_index(index,n.first-1)
+        if i >= index.len() { return .None }
+        let prev = index[i]
+        if prev.id+1 != n.first || !same_list(prev,head) ||
+            t.nodes[prev.id.to_u64()].end != head.from { return .None }
+        previous = head.from <= edit.start
+        head = prev
+        debt += prev.debt.to_u64()
+        count += 1
+        if right.end.to_u64() > head.from.to_u64()+quota { return .None }
+    }
+    if head.from >= right.end || t.nodes[head.id.to_u64()].kind() == N_DIRECTIVE { return .None }
+    // Include a right neighbour when cheap. The next completely retained
+    // token will then be distant from the user edit, even for ASI.
+    let j = at+1
+    while j < index.len() && j-at <= 64 {
+        let next = index[j]
+        let n = t.nodes[next.id.to_u64()]
+        if n.first <= tail.id { break }
+        if next.from == right.end && n.first == tail.id+1 && (next.state & A_FIRST) == 0 &&
+            same_list(tail,next) && n.end.to_u64() <= head.from.to_u64()+quota {
+            tail = next
+            debt += next.debt.to_u64()
+            right = n
+            count += 1
+            break
+        }
+        j += 1
+    }
+    if right.end.to_u64() > head.from.to_u64()+quota || right.end <= head.from { return .None }
+    let first = t.nodes[head.id.to_u64()].first
+    .Some(Window {begin:head.from,cut:right.end,first,limit:tail.id+1,count,debt,seed:head})
+}
+
+priv fn find_window(t: Tree, index: [Anchor], edit: Edit, policy: Policy, quota: u64) -> Option<Window> {
+    let i = by_end(t,index,edit.before)
+    let ceiling = edit.start.to_u64()+quota
+    let steps: u32 = 0
+    while i < index.len() && steps < 96 {
+        let a = index[i]
+        let n = t.nodes[a.id.to_u64()]
+        if n.end.to_u64() > ceiling { break }
+        // Permit a range across adjacent statements. Try the immediately
+        // enclosing list when a nested candidate fails a contextual guard.
+        if (!policy.top || (a.state & A_PROGRAM) != 0) && n.kind() != N_DIRECTIVE {
+            if window_at(t,index,i,edit,quota) is .Some(w) { return .Some(w) }
+        }
+        i += 1
+        steps += 1
+    }
+    .None
+}
+
+priv fn edit_length(s: [u8], old_size: u64, edit: Edit) -> bool {
+    let a = edit.start.to_u64()
+    let b = edit.before.to_u64()
+    let c = edit.after.to_u64()
+    a <= b && a <= c && b <= old_size && c <= s.len() &&
+        old_size-b == s.len()-c && (a == s.len() || (s[a] & 192) != 128) &&
+        (c == s.len() || (s[c] & 192) != 128)
+}
+
+priv fn full_session(s: [u8], opts: Options, policy: Policy, move old: Session, reason: UpdateKind) -> Session {
+    let p = new_parser(s,opts,move old.tree)
+    p.anchors = move old.anchors
+    p.anchors.clear()
+    p.capture = s.len() >= policy.minimum
+    if !p.out.stopped {
+        bump(mut p)
+        let count = body(mut p,true,true,true)
+        p.out.statements = count
+    }
+    let debt = p.debt
+    let anchors = move p.anchors
+    p.anchors = []
+    let tree = if p.restart { heap_parse(s,opts,move p.out) } else { finish_parse(s,move p) }
+    if !tree.ok() || tree.heap { anchors.clear() }
+    Session { tree:move tree,anchors:move anchors,debt,
+        scratch:move old.scratch,spare:move old.spare,update:Update {kind:reason} }
+}
+
+// Parse a complete sequence of statements. The enclosing parser stopped at
+// the previous token. All comments up to the following token are relexed.
+priv fn parse_window(mut p: Parser, w: Window, cut: u64) -> bool {
+    let start = w.seed
+    let program = (start.state & A_PROGRAM) != 0
+    let prologue = (start.state & A_PROLOGUE) != 0
+    let head = (start.state & A_FIRST) != 0
+    p.capture = true
+    p.ctx = anchor_context(start)
+    p.depth = start.state & A_DEPTH
+    p.end = (w.begin.to_u64()).to_u32()
+    p.far = start.reach.to_u64()
+    bump(mut p)
+    let count: u32 = 0
+    while p.prev.to_u64() < cut {
+        if p.k == T_EOF || (!program && p.k == '}') || p.at.to_u64() >= cut { return false }
+        let a = p.at.to_u64()
+        let m = next_id(p)
+        let edge = observe(p,head)
+        let debt_at = p.debt
+        statement(mut p,program,true)
+        if !p.out.ok() || p.ctx != anchor_context(start) || p.at.to_u64() <= a || p.prev.to_u64() > cut || p.prev.to_u64() <= a ||
+            next_id(p) <= m || last(p).first.to_u64() != m || last(p).end.to_u64() != p.prev.to_u64() ||
+            p.depth != (start.state & A_DEPTH) || p.trial != 0 || p.deferred != 0 || p.colon_stop != 0 ||
+            !p.labels.is_empty() || p.label_base != 0 { return false }
+        remember(mut p,edge,debt_at,m,program,program,prologue,head)
+        // Any change to the directive prologue can also affect a function
+        // header, even when its closing token and strictness appear identical.
+        if prologue && directive(mut p,m) { return false }
+        prologue = false
+        head = false
+        count += 1
+    }
+    if count == 0 || p.prev.to_u64() != cut || p.at.to_u64() < cut || p.restart { return false }
+    check_cover(mut p)
+    p.out.statements = count
+    p.out.ok()
+}
+
+priv fn update_session(s: [u8], opts: Options, policy: Policy, move old: Session, edit: Edit) -> Session {
+    let size = old.tree.nodes[old.tree.root().to_u64()].end.to_u64()
+    if !old.tree.ok() { return full_session(s,opts,policy,move old,.PriorErrors) }
+    if old.tree.heap { return full_session(s,opts,policy,move old,.Heap) }
+    if s.len() < policy.minimum || size < policy.minimum { return full_session(s,opts,policy,move old,.Small) }
+    if s.len() > MAX_SOURCE || !edit_length(s,size,edit) { return full_session(s,opts,policy,move old,.InvalidRange) }
+    if edit.start == edit.before && edit.before == edit.after {
+        old.update = Update {kind:.Same}
+        return old
+    }
+    let less = if size < s.len() { size } else { s.len() }
+    let quota = less/policy.fraction
+    let candidate = find_window(old.tree,old.anchors.view_of(),edit,policy,quota)
+    if candidate is .Some(w) {
+        let begin = w.begin.to_u64()
+        let cut = w.cut.to_u64()+edit.after.to_u64()-edit.before.to_u64()
+        if cut <= begin || cut > begin+quota || cut > s.len() {
+            return full_session(s,opts,policy,move old,.Budget)
+        }
+        // Cut off pathological rescans, even in an unterminated token.
+        // A result touching the artificial EOF is never eligible for reuse.
+        let ceiling = std.bytes.utf8_safe_prefix_len(s,begin+quota+64)
+        let p = reserve_parser(s[0..ceiling],opts,move old.scratch,cut-begin)
+        old.scratch = Tree {}
+        p.anchors = move old.spare
+        old.spare = []
+        p.anchors.clear()
+        let okay = parse_window(mut p,w,cut)
+        // A full parse would restart on the heap above the first rewind
+        // threshold. Account for the unchanged work and the replacement,
+        // without charging the old window a second time on the next edit.
+        let over = (ceiling < s.len() && (p.end.to_u64()+8 >= ceiling || p.far >= ceiling)) ||
+            w.debt > old.debt || old.debt-w.debt+p.debt > s.len()*2+512
+        if !okay || over {
+            old.scratch = move p.out
+            old.spare = move p.anchors
+            let reason: UpdateKind = if over { .Budget } else { .Resync }
+            return full_session(s,opts,policy,move old,reason)
+        }
+        stitch(mut old,p,w,edit,policy.scalar)
+        old.scratch = move p.out
+        old.spare = move p.anchors
+        if opts.check || opts.attach {
+            // A splice may retain an await reference in the untouched tree.
+            let complete = Parser {src:s,saw_await_ref:true,ts:opts.language is .Ts | .Tsx | .Dts,jsx:opts.language is .Jsx | .Tsx,
+                module:opts.goal == .Module, options:opts, out:move old.tree}
+            old.tree = finish_tree(move complete)
+            if !old.tree.ok() { return full_session(s,opts,policy,move old,.Diagnostics) }
+        }
+        return old
+    }
+    full_session(s,opts,policy,move old,.Context)
+}

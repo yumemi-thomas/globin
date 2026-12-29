@@ -1,0 +1,66 @@
+namespace globin
+
+test "regexp property, group names, escapes and quantifiers" {
+    let opt = Options { check:true }
+    let good: Vec<str> = ["/\\1(a)/u","/\\k<x>(?<x>b)/u", "/(?<x>a)|(?<x>b)/u",
+        "/(?:(?<x>a)|(?:(?<x>b)|(?<x>c)))/u","/((?<x>a)|(?<x>b))\\k<x>/u",
+        "/(?<\\uD835\\uDC00>1)\\k<𝐀>/", "/(?<\\u{10400}>.)\\k<𐐀>/u",
+        "/(?<=a)(?<!b)(?=x)?/", "/(?si-:x)(?-s:x)(?m-i:x)/", "/\\A\\Z\\z/u",
+        "/\\p{gc=Letter}\\P{Space_Separator}\\p{scx=Qaai}\\p{WSpace}/u",
+        "/[\\d-a]/", "/[\\c0-\\cz]/", "/[\\uD800\\uDC00-\\u{10FFFF}]/u",
+        "/a{001,01}b{999999999999999999999,1000000000000000000000}?/u",
+        "/\\8\\k\\u{no}\\9/", "/\\p{RGI_Emoji}/v", "/[\\q{a|b}--[a-z]]/v",
+        "/[^\\q{abc}&&[a-z]]/v", "/[^a--\\q{ab}]/v", "/[a-z\\p{Script=Han}\\q{a|}]/v"]
+    for text in good {
+        let t = parse(text,opt)
+        if !t.ok() { dbg(text.clone()) }
+        assert t.ok()
+    }
+    let bad: Vec<str> = ["/(?<x>a)(?:b|(?<x>b))/", "/(?:(?<x>a)|b)(?<x>b)/", "/(?<x>a(?<x>b))/u",
+        "/(?<x>a)(?<\\u0078>b)/u", "/(?<>b)/u", "/\\k<a>(?<b>b)/", "/\\2(a)/u",
+        "/(?i-i:bad)/", "/(?-:x)/", "/(?s--:x)/", "/(?=a)?/u", "/(?<=x)*/", "/\\b?/u",
+        "/\\A+/v", "/\\Z{2}/u","/a{11111111111111111111,11111111111111111110}/", "/[\\d-a]/u",
+        "/[z-a]/", "/[z-a]/v","/[a&&b--c]/v","/[a-b&&c]/v","/[a&&]/v","/[a&&&]/v",
+        "/[^^^]/v","/[^\\q{a|}]/v","/[^\\q{abc}--a]/v","/[\\q{\\w}]/v","/\\P{RGI_Emoji}/v",
+        "/\\p{RGI_Emoji}/u","/\\p{sc=Letter}/u","/\\p{space=Y}/v","/\\p{gc=Ll=Lu}/u"]
+    for text in bad {
+        let t = parse(text,opt)
+        if t.ok() { dbg(text.clone()) }
+        assert !t.ok() && t.diagnostics[0].code == D_REGEX && !t.stopped
+    }
+}
+test "regexp validation has explicit bounded stacks" {
+    let text = "/"
+    text.push("(".repeat(8192))
+    text.push("a")
+    text.push(")".repeat(8192))
+    text.push("/u; /")
+    text.push("[".repeat(8192))
+    text.push("a")
+    text.push("]".repeat(8192))
+    text.push("/v;")
+    assert parse(text,Options {check:true}).ok()
+    let over = "/"
+    over.push("(".repeat(65537))
+    over.push(")".repeat(65537))
+    over.push("/;")
+    let recovered = parse(over,Options {check:true})
+    assert recovered.stopped && recovered.diagnostics[0].code == D_DEPTH
+    assert parse(over,Options {}).ok()
+}
+test "regexp escape and class carry across vector chunks" {
+    for pad in 1..66 {
+        let start = "/"
+        start.push("a".repeat(pad))
+        for run in 0..35 {
+            let text = start.clone()
+            text.push("\\".repeat(run))
+            if (run & 1) != 0 { text.push("/") }
+            text.push("[a/\\]]")
+            let end = text.len()
+            text.push("/gi; const next = 1;")
+            assert regex_end(text,1) == end
+            assert parse(text,Options {check:true}).ok()
+        }
+    }
+}

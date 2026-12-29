@@ -1,0 +1,143 @@
+namespace globin
+
+test "lexical declarations check the binding side of nested patterns" {
+    let opt = Options {goal:.Script,check:true}
+    let ok: Vec<str> = ["let {let:x} = y;", "var {let} = y;", "var [{a:let}] = z;",
+        "let {x = function(let){return let}} = z;", "let {[let]: x} = z;",
+        "for (\\u006cet of xs) {}", "try {} catch ({let}) {}"]
+    for s in ok { assert parse(s,opt).ok() }
+    let no: Vec<str> = ["let {let} = z;", "const {let:x, y:let} = z;", "let {x:{let}} = z;",
+        "let {\\u006cet} = z;", "const [,...let] = z;", "let {...let} = z;", "for(let {let} of xs) {}",
+        "const [{y:[l\\u0065t = 1]}] = z;"]
+    for s in no { assert !parse(s,opt).ok() }
+    assert !parse("function f(\\u0065val) {}",Options {check:true}).ok()
+}
+
+test "distinguish type contexts from runtime bindings" {
+    let opt = Options {language:.Ts,check:true}
+    let ok: Vec<str> = ["type eval = 1; interface arguments { x: eval }", "type A = keyof.T;",
+        "type A = keyof /*comment*/ .T;", "type A = infer.T;", "type A = any.T;", "type F = A.default;",
+        "function f(keyof: unknown): keyof is string {return true;}",
+        "declare function f(await: X): void;", "type O = {[await: string]: boolean};",
+        "type K = { [key in keyof T as `prefix$${key}`]: T[key] };",
+        "interface I extends A.default {}", "abstract class C {abstract x: number}",
+        "declare enum eval {A} namespace arguments {}", "import type {args as arguments} from 'm';"]
+    for s in ok { assert parse(s,opt).ok() }
+    let no: Vec<str> = ["let eval = 1;", "type X = \\u0061ny;", "class number {}",
+        "enum symbol {}", "type I = { [false in T]: 1 };", "interface T extends default {}",
+        "type A<unknown> = 1", "class C implements boolean {}", "interface string {}",
+        "type T = [for: number];", "type F = (x:X)=>return is X;", "type T = Y<break>;",
+        "type U = typeof import('u').private;", "class X {abstract x: number}",
+        "declare var eval: T;", "type K = { [any in keyof T]: never };"]
+    for s in no { assert !parse(s,opt).ok() }
+}
+
+test "keyword productions require literal spellings, names may contain escapes" {
+    let js = Options {check:true}
+    let ts = Options {check:true,language:.Ts}
+    let invalid: Vec<str> = [
+        "try {} \\u0063atch (e) {} finally {}", "try {} catch {} fin\\u0061lly {}",
+        "class D ext\\u0065nds B {}", "export * from 'x' w\\u0069th { type:'json' }",
+        "for aw\\u0061it (const x of y) {}"]
+    for s in invalid { assert !parse(s,js).ok() && !parse(s,ts).ok() }
+    let bad: Vec<str> = [
+        "const e\\u006eum E { A }", "export \\u0069nterface X {}",
+        "class X \\u0069mplements I {}", "interface X \\u0065xtends I {}",
+        "type X = \\u0074ypeof y", "type X = T \\u0065xtends U ? T : U",
+        "type X = \\u0069mport('x')", "class A { constructor(p\\u0072ivate x:number){} }",
+        "class A { \\u0063onstructor() {} }"]
+    for s in bad { assert !parse(s,ts).ok() }
+    assert parse("class A { \\u0063onstructor() {} }",js).ok()
+    assert parse("class A { 'constr\\u0075ctor'() {} }",ts).ok()
+    assert parse("({\\u0063atch: 1, w\\u0069th: true}); a.\\u0065xtends;",js).ok()
+    assert parse("type T = X.\\u0069mport;",ts).ok()
+}
+
+test "TypeScript cooks erased parameter and module modifiers in selected contexts" {
+    let ts = Options {check:true,language:.Ts}
+    let ok: Vec<str> = ["function f(t\\u0068is:T){}", "type F = (\\u0074his:A) => void;",
+        "declare \\u0067lobal { interface Window {} }", "import \\u0074ype X from 'm';",
+        "export { \\u0074ype X as Y } from 'm';", "import { type \\u0061s X } from 'm';"]
+    for s in ok { assert parse(s,ts).ok() }
+    let no: Vec<str> = ["class C { constructor(t\\u0068is:T){} }", "const f = (t\\u0068is: any) => 1;",
+        "export \\u0074ype { X } from 'm';", "import { X \\u0061s Y } from 'm';",
+        "global { interface Window {} }", "function f(){return new.\\u0074arget;}", "const x = import.\\u006deta;"]
+    for s in no { assert !parse(s,ts).ok() }
+    let t = parse("import { \\u0074ype A, \\u0074ype as B } from 'm';",ts)
+    assert t.ok()
+    let count: u32 = 0
+    for n in t.nodes {
+        if n.kind() == N_IMPORTSPECIFIER {
+            assert n.has(F_TYPEONLY) == (count == 0)
+            count += 1
+        }
+    }
+    assert count == 2
+}
+
+test "erasure and emitted binding checks for internal modules" {
+    let ts = Options {language:.Ts,check:true}
+    let plain = Options {language:.Ts}
+    let good: Vec<str> = [
+        "namespace await {export type T = string}", "namespace N {export const await=0; export const v=await+1}",
+        "namespace N {export const {v:await} = obj}", "declare namespace N.let {export const await:number}",
+        "const enum eval{A}", "declare enum arguments{}", "namespace await {export namespace Q {const enum V{A}}}",
+        "namespace A.default {export type Q = boolean}", "declare class await {}", "enum N{await}",
+        "function f(){type await = string}", "type T = {x:(await: number)=>number}", "interface I{f(await:T):void}"
+    ]
+    let bad: Vec<str> = [
+        "enum await {A}", "enum eval {X}", "namespace arguments {;}", "namespace A.let {}",
+        "namespace A.await {export const answer = 42}", "namespace A.default {export enum E {X}}",
+        "namespace N { const {x:await}=v; }", "namespace N { let [await]=v; }", "namespace N { export function await(){} }",
+        "namespace N { export class await {} }","namespace N {const f=class await{};}",
+        "namespace N { try {} catch (await) {} }", "namespace await { export declare let v:number; }",
+        "const N=1; namespace N {export const enum V {X}}", "namespace A.\\u0065val {export enum V{}}"
+    ]
+    for s in good { assert parse(s,ts).ok() }
+    for s in bad { assert parse(s,plain).ok() && !parse(s,ts).ok() }
+    let t = parse("namespace N { export namespace Q { const enum Z{} } }",ts)
+    let count: u32 = 0
+    for n in t.nodes {
+        if n.kind() == N_NAMESPACE {
+            assert n.has(F_CONSTONLY) && !n.has(F_TYPEONLY)
+            count += 1
+        }
+    }
+    assert t.ok() && count == 2
+    assert parse("enum await {A} namespace eval { export const x = 2 }",Options {language:.Ts,goal:.Script,check:true}).ok()
+}
+
+test "check captured internal module names across scopes and declaration order" {
+    let ts = Options {language:.Ts,check:true}
+    let good: Vec<str> = [
+        "namespace N {function f(){return await;} export const await=1;}",
+        "namespace N {export const await=1;} namespace N {const f=()=>await;}",
+        "namespace N {export var await:number;} namespace N.M {const f=(a=await)=>a;}",
+        "namespace N {export const {v:await}=obj; class C{static v=await}}",
+        "namespace N {export let [await]=[0];const f=(x={await})=>x;}",
+        "declare namespace N {enum await{X}} namespace N {const v=await;}",
+        "declare namespace N.M {const await:number} namespace N {export namespace M {const f=()=>await;}}",
+        "namespace N { export const await=1; namespace Q { function f(){return {await};} } }",
+        "enum E {await, v=await+1}", "namespace N { ({class: 1, let: 2}); }"
+    ]
+    let bad: Vec<str> = [
+        "declare const await:number; enum E{A=await}",
+        "namespace N {const f=await=>1;}", "namespace N {export var await:number; const f=async(a=await)=>a;}",
+        "namespace N {export const await=1; class C { static { const v=await; } }}",
+        "namespace N {export const await=1; namespace Q {declare const await:number;const f=()=>await;}}",
+        "namespace N {export const await=0;} namespace Q {function f(){return await;}}",
+        "namespace N {export var await:number;const f=()=>await ** 2;}",
+        "namespace N {export var await:number;const f=()=>await as number;}"
+    ]
+    for s in good { assert parse(s,ts).ok() }
+    for s in bad { assert !parse(s,ts).ok() }
+}
+
+test "capture lookup is iterative even when paths exceed direct depth" {
+    let s = "namespace Root {export const await=1;"
+    for _ in 0..4096 { s.push("export namespace Q{") }
+    s.push("const f=()=>await;")
+    for _ in 0..4097 { s.push("}") }
+    let t = parse(s,Options {language:.Ts,check:true})
+    assert t.ok() && t.heap
+}

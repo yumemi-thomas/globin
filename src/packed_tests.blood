@@ -1,0 +1,32 @@
+namespace globin
+
+test "short symbols distinguish zeros and length, share escaped bytes and private spellings" {
+    let c = Scopes {}
+    let a = Node {start:0,end:1,tag:N_BINDING,first:0}
+    let b = Node {start:0,end:2,tag:N_PRIVATENAME,first:0}
+    let esc = Node {start:0,end:6,tag:N_BINDING | F_ESCAPED,first:0}
+    let id = intern(mut c,a,"a")
+    assert id == intern(mut c,b,"#a")
+    assert id == intern(mut c,esc,"\\u0061")
+    assert id != intern(mut c,a,"b")
+    let data: [u8;8] = [0;8]
+    for size in 0..9 {
+        let t = Node {start:0,end:size.to_u32(),tag:N_NAME,first:0}
+        let key = intern(mut c,t,data[0..8])
+        for j in 0..size {
+            let shorter = Node {start:0,end:j.to_u32(),tag:N_NAME,first:0}
+            assert key != intern(mut c,shorter,data[0..8])
+        }
+        assert key == intern(mut c,t,data[0..8])
+    }
+}
+
+test "names interned from raw and cooked forms agree across both maps" {
+    let opts = Options {check:true,goal:.Module}
+    for source in ["let a; let \\u0061;", "let abcdefg; let \\u0061bcdefg;", "let abcdefgh; let \\u0061bcdefgh;", "let π; let \\u03c0;", "let foo; export {foo as default}; export default 1;"] {
+        let t = parse(source,opts)
+        assert !t.ok() && t.diagnostics[0].code == D_DUPLICATE
+    }
+    let good = parse("let a, abcdefg, abcdefgh, π; export {a, abcdefg, abcdefgh, π};",opts)
+    assert good.ok()
+}

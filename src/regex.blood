@@ -1,0 +1,512 @@
+namespace globin
+
+// ECMA-262 Pattern validation is opt-in alongside early errors. No matching,
+// execution or compilation of source text takes place. Both stacks are explicit.
+@derive(Copy)
+priv struct RxGroup {
+    atom: bool = false
+    // The half-open range of named group ordinals in completed alternatives.
+    start: u32 = 0
+    cut: u32 = 0
+}
+priv struct Pattern {
+    unicode: bool
+    sets: bool
+    i: u64 = 0
+    fault: u64 = 0
+    limit: bool = false
+    groups: Vec<RxGroup> = []
+    captures: u32 = 0
+    max_ref: u32 = 0
+    named: u32 = 0
+    names: Map<str,u32> = Map.new()
+    last: Vec<u32> = []
+    named_mode: u32 = 0
+}
+priv const RX_CLASS: u32 = 0x110002
+priv const RX_STRINGS: u32 = 0x110003
+
+// Legacy patterns can treat k as an identity escape only when the entire
+// pattern has no named capture. Pay for this scan only on the first such escape.
+priv fn rx_needs_name(mut r: Pattern, s: [u8]) -> bool {
+    if r.unicode || r.named > 0 { return true }
+    if r.named_mode > 0 { return r.named_mode == 2 }
+    let cls = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == '\\' { i += 1; continue }
+        if c == '[' { cls = true }
+        else if c == ']' { cls = false }
+        else if !cls && c == '(' && ch(s,i) == '?' && ch(s,i+1) == '<' && ch(s,i+2) != '=' && ch(s,i+2) != '!' {
+            r.named_mode = 2
+            return true
+        }
+    }
+    r.named_mode = 1
+    false
+}
+
+priv fn rx_unicode(s: [u8], mut i: u64, unicode: bool) -> u32 {
+    let braces = ch(s,i) == '{'
+    if braces && !unicode { return INVALID_CP }
+    let cp = hex_escape(s,mut i,4)
+    if !braces && unicode && cp >= 0xd800 && cp <= 0xdbff &&
+       ch(s,i) == '\\' && ch(s,i+1) == 'u' && ch(s,i+2) != '{' {
+        let j = i+2
+        let low = hex_escape(s,mut j,4)
+        if low >= 0xdc00 && low <= 0xdfff {
+            i = j
+            return 0x10000 + ((cp-0xd800)<<10) + low - 0xdc00
+        }
+    }
+    cp
+}
+
+// A previous declaration is disjoint precisely when an open disjunction
+// contains it in a completed branch. These ranges are ordered and disjoint.
+// If the most recent equal name is disjoint, all earlier valid ones are too.
+priv fn rx_disjoint(r: Pattern, ordinal: u32) -> bool {
+    let lo: u64 = 0
+    let hi = r.groups.len()
+    while lo < hi {
+        let mid = (lo+hi)>>1
+        if r.groups[mid].start <= ordinal { lo = mid+1 } else { hi = mid }
+    }
+    lo > 0 && ordinal < r.groups[lo-1].cut
+}
+
+priv fn rx_name(mut r: Pattern, s: [u8], decl: bool) -> bool {
+    if ch(s,r.i) != '<' { return false }
+    r.i += 1
+    let a = r.i
+    let bytes = std.bytes.Bytes.new()
+    while r.i < s.len() && s[r.i] != '>' {
+        let first = r.i == a
+        let cp: u32 = 0
+        if s[r.i] == '\\' {
+            if ch(s,r.i+1) != 'u' { return false }
+            r.i += 2
+            cp = rx_unicode(s,mut r.i,true)
+        } else {
+            cp = scalar(s,r.i)
+            r.i += width(s[r.i])
+        }
+        if !valid_cp(cp,first) { return false }
+        encode(mut bytes,cp)
+    }
+    if r.i == a || r.i == s.len() { return false }
+    r.i += 1
+    let key = (try bytes.to_str()).ok() ?? ""
+    let number = r.names.len().to_u32()
+    let id = r.names.ensure_str(key,number)
+    if id == r.last.len() { r.last.push(0) }
+    if decl {
+        let prev = r.last[id]
+        if prev != 0 && !rx_disjoint(r,prev-1) { return false }
+        r.named += 1
+        r.last[id] = r.named
+    }
+    true
+}
+
+priv fn rx_property(mut r: Pattern, s: [u8], negative: bool) -> u32 {
+    if ch(s,r.i) != '{' { return INVALID_CP }
+    r.i += 1
+    let a = r.i
+    while r.i < s.len() && s[r.i] != '}' && s[r.i] != '=' { r.i += 1 }
+    if r.i == s.len() { return INVALID_CP }
+    let key = s[a..r.i]
+    if s[r.i] == '=' {
+        r.i += 1
+        let b = r.i
+        while r.i < s.len() && s[r.i] != '}' { r.i += 1 }
+        if r.i == s.len() { return INVALID_CP }
+        let value = property_kind(s[b..r.i])
+        r.i += 1
+        if (key.eq("General_Category") || key.eq("gc")) && (value & 2) != 0 { return RX_CLASS }
+        if (key.eq("Script") || key.eq("sc") || key.eq("Script_Extensions") || key.eq("scx")) &&
+            (value & 4) != 0 { return RX_CLASS }
+    } else {
+        r.i += 1
+        let kind = property_kind(key)
+        if (kind & 3) != 0 { return RX_CLASS }
+        if (kind & 8) != 0 && r.sets && !negative { return RX_STRINGS }
+    }
+    INVALID_CP
+}
+
+priv fn rx_identity(c: u8, cls: bool, sets: bool) -> bool {
+    match c {
+        '^' | 36 | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true
+        '-' => cls
+        '&' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | 96 | '~' => cls && sets
+        _ => false
+    }
+}
+
+priv fn rx_escape(mut r: Pattern, s: [u8], cls: bool) -> u32 {
+    if r.i >= s.len() { return INVALID_CP }
+    let c = s[r.i]
+    r.i += 1
+    match c {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => return RX_CLASS
+        'b' => return 8
+        't' => return 9
+        'n' => return 10
+        'v' => return 11
+        'f' => return 12
+        'r' => return 13
+        'p' | 'P' => {
+            if r.unicode { return rx_property(mut r,s,c == 'P') }
+        }
+        'k' => {
+            if rx_needs_name(mut r,s) {
+                if cls || !rx_name(mut r,s,false) { return INVALID_CP }
+                return RX_CLASS
+            }
+        }
+        'c' => {
+            let d = ch(s,r.i)
+            if ((d|32) >= 'a' && (d|32) <= 'z') || (cls && !r.unicode && (decimal(d) || d == '_')) {
+                r.i += 1
+                return (d & 31).to_u32()
+            }
+            if r.unicode { return INVALID_CP }
+            r.i -= 1
+            return 92
+        }
+        'x' | 'u' => {
+            let at = r.i
+            let cp = if c == 'x' { hex_escape(s,mut r.i,2) } else { rx_unicode(s,mut r.i,r.unicode) }
+            if cp != INVALID_CP || r.unicode { return cp }
+            r.i = at
+        }
+        _ => {}
+    }
+    if decimal(c) {
+        if c == '0' && !decimal(ch(s,r.i)) { return 0 }
+        if r.unicode {
+            if cls || c == '0' { return INVALID_CP }
+            let n = digit(c)
+            while decimal(ch(s,r.i)) {
+                if n <= 100000000 { n = n*10 + digit(s[r.i]) }
+                r.i += 1
+            }
+            if n > r.max_ref { r.max_ref = n }
+            return RX_CLASS
+        }
+        if c < '8' {
+            let n = digit(c)
+            let stop = r.i + if n < 4 { 2 } else { 1 }
+            while r.i < stop && digit(ch(s,r.i)) < 8 {
+                n = n*8 + digit(s[r.i])
+                r.i += 1
+            }
+            return n
+        }
+    }
+    if r.unicode && !rx_identity(c,cls,r.sets) { return INVALID_CP }
+    if c >= 128 {
+        let cp = scalar(s,r.i-1)
+        r.i += width(c)-1
+        return cp
+    }
+    c.to_u32()
+}
+
+// In non-Unicode mode an unescaped astral character supplies two code units.
+// Preserve the second unit across range boundaries.
+priv fn rx_legacy_unit(mut r: Pattern, s: [u8], mut pending: u32) -> u32 {
+    if pending != 0 {
+        let cp = pending
+        pending = 0
+        return cp
+    }
+    if r.i >= s.len() { return INVALID_CP }
+    let cp: u32 = 0
+    if s[r.i] == '\\' {
+        r.i += 1
+        cp = rx_escape(mut r,s,true)
+    } else {
+        cp = scalar(s,r.i)
+        r.i += width(s[r.i])
+    }
+    if !r.unicode && cp > 0xffff && cp < INVALID_CP {
+        pending = 0xdc00 | (cp & 1023)
+        return 0xd800 | ((cp-0x10000)>>10)
+    }
+    cp
+}
+
+priv fn rx_classic(mut r: Pattern, s: [u8]) -> bool {
+    if ch(s,r.i) == '^' { r.i += 1 }
+    let pending: u32 = 0
+    while r.i < s.len() || pending != 0 {
+        r.fault = r.i
+        if pending == 0 && ch(s,r.i) == ']' { r.i += 1; return true }
+        let a = rx_legacy_unit(mut r,s,mut pending)
+        if a == INVALID_CP { return false }
+        if pending == 0 && ch(s,r.i) == '-' && ch(s,r.i+1) != ']' {
+            r.i += 1
+            let b = rx_legacy_unit(mut r,s,mut pending)
+            if b == INVALID_CP { return false }
+            if a == RX_CLASS || b == RX_CLASS {
+                if r.unicode { return false }
+            } else if a > b { return false }
+        }
+    }
+    false
+}
+
+priv fn rx_v_atom(mut r: Pattern, s: [u8]) -> u32 {
+    if r.i >= s.len() { return INVALID_CP }
+    let c = s[r.i]
+    match c {
+        '\\' => { r.i += 1; return rx_escape(mut r,s,true) }
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|' => return INVALID_CP
+        '&' | '!' | '#' | 36 | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | 96 | '~' => {
+            if ch(s,r.i+1) == c { return INVALID_CP }
+        }
+        _ => {}
+    }
+    let cp = scalar(s,r.i)
+    r.i += width(c)
+    cp
+}
+priv fn rx_q(mut r: Pattern, s: [u8]) -> u32 {
+    if ch(s,r.i+2) != '{' { return INVALID_CP }
+    r.i += 3
+    let chars: u32 = 0
+    let strings = false
+    while r.i < s.len() {
+        let c = s[r.i]
+        if c == '|' || c == '}' {
+            r.i += 1
+            if chars != 1 { strings = true }
+            if c == '}' { return if strings { RX_STRINGS } else { RX_CLASS } }
+            chars = 0
+        } else {
+            if rx_v_atom(mut r,s) >= INVALID_CP { return INVALID_CP }
+            chars += 1
+        }
+    }
+    INVALID_CP
+}
+
+@derive(Copy)
+priv struct RxSet {
+    negative: bool
+    op: u32 = 0
+    have: bool = false
+    strings: bool = false
+}
+priv fn rx_new_set(mut r: Pattern, s: [u8]) -> RxSet {
+    let negative = ch(s,r.i) == '^'
+    if negative { r.i += 1 }
+    RxSet { negative }
+}
+
+priv fn rx_sets(mut r: Pattern, s: [u8]) -> bool {
+    let stack: Vec<RxSet> = []
+    let cur = rx_new_set(mut r,s)
+    while r.i < s.len() {
+        r.fault = r.i
+        let c = s[r.i]
+        let strings = false
+        if c == ']' {
+            if (cur.op >= 2 && !cur.have) || (cur.negative && cur.strings) { return false }
+            r.i += 1
+            if stack.is_empty() { return true }
+            strings = cur.strings
+            cur = stack.pop() ?? RxSet {negative:false}
+        } else {
+            if (c == '&' || c == '-') && ch(s,r.i+1) == c {
+                let op: u32 = if c == '&' { 2 } else { 3 }
+                if !cur.have || (cur.op != 0 && cur.op != op) || ch(s,r.i+2) == c { return false }
+                cur.op = op
+                cur.have = false
+                r.i += 2
+                continue
+            }
+            if cur.have {
+                if cur.op >= 2 { return false }
+                cur.op = 1
+            }
+            if c == '[' {
+                if stack.len() >= MAX_DEPTH.to_u64() { r.limit = true; return false }
+                r.i += 1
+                stack.push(cur)
+                cur = rx_new_set(mut r,s)
+                continue
+            }
+            let a = if c == '\\' && ch(s,r.i+1) == 'q' { rx_q(mut r,s) } else { rx_v_atom(mut r,s) }
+            if a == INVALID_CP { return false }
+            strings = a == RX_STRINGS
+            if ch(s,r.i) == '-' && ch(s,r.i+1) != '-' {
+                if cur.op >= 2 || a >= INVALID_CP { return false }
+                r.i += 1
+                let b = rx_v_atom(mut r,s)
+                if b >= INVALID_CP || a > b { return false }
+                cur.op = 1
+            }
+        }
+        if cur.op == 2 { cur.strings = cur.strings && strings }
+        else if cur.op != 3 { cur.strings = cur.strings || strings }
+        cur.have = true
+    }
+    false
+}
+
+// The quantifier comparison deliberately does not convert unbounded decimal
+// strings to a machine integer. Return 0 for an incomplete legacy literal,
+// 1 for a well-formed quantifier and 2 for a reversed interval.
+priv fn rx_braces(mut r: Pattern, s: [u8]) -> u32 {
+    let i = r.i
+    let a = i
+    while decimal(ch(s,i)) { i += 1 }
+    if i == a { return 0 }
+    let b = i
+    let c = i
+    if ch(s,i) == ',' {
+        i += 1
+        c = i
+        while decimal(ch(s,i)) { i += 1 }
+    }
+    if ch(s,i) != '}' { return 0 }
+    r.i = i+1
+    if i == c { return 1 }
+    while a < b && s[a] == '0' { a += 1 }
+    while c < i && s[c] == '0' { c += 1 }
+    if b-a != i-c { return if b-a > i-c { 2 } else { 1 } }
+    while a < b {
+        if s[a] != s[c] { return if s[a] > s[c] { 2 } else { 1 } }
+        a += 1
+        c += 1
+    }
+    1
+}
+
+priv fn rx_modifiers(mut r: Pattern, s: [u8]) -> bool {
+    let dash = false
+    let flags: u32 = 0
+    while r.i < s.len() {
+        let c = s[r.i]
+        r.i += 1
+        if c == ':' { return !dash || flags != 0 }
+        if c == '-' && !dash { dash = true; continue }
+        let flag: u32 = match c { 'i' => 1, 'm' => 2, 's' => 4, _ => 0 }
+        if flag == 0 || (flags & flag) != 0 { return false }
+        flags |= flag
+    }
+    false
+}
+priv fn rx_open(mut r: Pattern, s: [u8]) -> bool {
+    let atom = true
+    if ch(s,r.i) == '?' {
+        r.i += 1
+        let c = ch(s,r.i)
+        if c == '=' || c == '!' {
+            r.i += 1
+            atom = !r.unicode
+        } else if c == '<' {
+            if ch(s,r.i+1) == '=' || ch(s,r.i+1) == '!' {
+                r.i += 2
+                atom = false
+            } else {
+                if !rx_name(mut r,s,true) { return false }
+                r.captures += 1
+            }
+        } else if !rx_modifiers(mut r,s) { return false }
+    } else { r.captures += 1 }
+    if r.groups.len() > MAX_DEPTH.to_u64() { r.limit = true; return false }
+    r.groups.push(RxGroup {atom,start:r.named,cut:r.named})
+    true
+}
+
+priv fn rx_validate(mut r: Pattern, s: [u8]) -> bool {
+    r.groups.push(RxGroup {})
+    let atom = false
+    while r.i < s.len() {
+        r.fault = r.i
+        let c = s[r.i]
+        r.i += 1
+        match c {
+            '(' => {
+                if !rx_open(mut r,s) { return false }
+                atom = false
+            }
+            ')' => {
+                if r.groups.len() == 1 { return false }
+                let frame = r.groups.pop() ?? RxGroup {}
+                atom = frame.atom
+            }
+            '|' => {
+                let top = r.groups.len()-1
+                r.groups[top].cut = r.named
+                atom = false
+            }
+            '^' | 36 => { atom = false }
+            '*' | '+' | '?' | '{' => {
+                if c == '{' {
+                    let q = rx_braces(mut r,s)
+                    if q == 0 && !r.unicode { atom = true; continue }
+                    if q != 1 { return false }
+                }
+                if !atom { return false }
+                if ch(s,r.i) == '?' { r.i += 1 }
+                atom = false
+            }
+            '}' | ']' => {
+                if r.unicode { return false }
+                atom = true
+            }
+            '[' => {
+                if r.sets {
+                    if !rx_sets(mut r,s) { return false }
+                } else if !rx_classic(mut r,s) { return false }
+                atom = true
+            }
+            '\\' => {
+                let d = ch(s,r.i)
+                if d == 'b' || d == 'B' || (r.unicode && (d == 'A' || d == 'Z' || d == 'z')) {
+                    atom = false
+                    r.i += 1
+                } else {
+                    if rx_escape(mut r,s,false) == INVALID_CP { return false }
+                    atom = true
+                }
+            }
+            _ => {
+                if c >= 128 { r.i += width(c)-1 }
+                atom = true
+            }
+        }
+    }
+    if r.groups.len() != 1 || r.max_ref > r.captures { return false }
+    for id in r.last { if id == 0 { return false } }
+    true
+}
+
+priv fn check_regexes(mut p: Parser, schedule: [u64]) {
+    let count = p.out.root().to_u64()
+    for group in 0..schedule.len() {
+        let bits = schedule[group] >> 42
+        if bits == 0 { continue }
+        let top = if group*21+21 < count { group*21+21 } else { count }
+        while bits != 0 {
+            let bit = 63-bits.leading_zeros()
+            bits ^= 1u64 << bit
+            let n = p.out.nodes[top-1-bit]
+            let body = n.regexp_pattern(p.src)
+            let r = Pattern {unicode:(n.op() & 192) != 0,sets:(n.op() & 128) != 0}
+            if !rx_validate(mut r,body) {
+                let pos = n.start.to_u64()+1+r.fault
+                let end = if r.fault < body.len() { pos+width(body[r.fault]) } else { pos }
+                problem(mut p,if r.limit { D_DEPTH } else { D_REGEX },pos,end,0)
+                if p.out.stopped { return }
+            }
+        }
+    }
+}

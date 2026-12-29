@@ -1,0 +1,505 @@
+namespace globin
+
+// Binding positions use their own grammar. Array and object expressions undergo an
+// in-place conversion when an assignment operator proves a destructuring goal.
+// A lexical declaration forbids the bound name "let" even inside a
+// nested pattern. Computed keys and initializer expressions are not bindings.
+priv fn binding(mut p: Parser, lexical: bool) {
+    if p.k == '[' {
+        if !enter(mut p) { return }
+        let first = next_id(p)
+        let a = p.at.to_u64()
+        bump(mut p)
+        let f: u32 = 0
+        while p.k != ']' && p.k != T_EOF {
+            let before = p.at.to_u64()
+            let m = next_id(p)
+            if p.k == ',' {
+                leaf(mut p,p.at.to_u64(),p.end.to_u64(),N_HOLE)
+                bump(mut p)
+                continue
+            }
+            let rest = eat(mut p,T_ELLIPSIS)
+            binding(mut p,lexical)
+            if rest { close(mut p,m,before,N_REST); break }
+            if eat(mut p,'=') {
+                delimited_expr(mut p,ASSIGN)
+                close(mut p,m,before,N_DEFAULTPATTERN)
+            }
+            if !eat(mut p,',') { break }
+            if p.k == ']' { f = F_TRAILING }
+            progress(mut p,before)
+        }
+        need(mut p,']')
+        close(mut p,first,a,N_ARRAYPATTERN | f)
+        leave(mut p)
+    } else if p.k == '{' {
+        if !enter(mut p) { return }
+        object(mut p,true,lexical)
+        leave(mut p)
+    } else {
+        if lexical && p.k == T_LET { error_at(mut p,D_DECLARATION) }
+        id(mut p,N_BINDING)
+    }
+}
+
+@inline(always)
+priv fn key_start(k: u32) -> bool {
+    word(k) || k == '[' || k == T_STR || k == T_NUM || k == T_BIG || k == T_HASHNAME
+}
+priv fn key(mut p: Parser, private_ok: bool) -> u32 {
+    if word(p.k) { token(mut p,N_NAME); return 0 }
+    match p.k {
+        T_STR => token(mut p,N_STRING)
+        T_NUM => token(mut p,N_NUMBER)
+        T_BIG => token(mut p,N_BIGINT)
+        T_HASHNAME => {
+            if !private_ok { error_at(mut p,D_IDENTIFIER) }
+            token(mut p,N_PRIVATENAME)
+        }
+        '[' => {
+            let m = next_id(p)
+            let a = p.at.to_u64()
+            bump(mut p)
+            delimited_expr(mut p,ASSIGN)
+            need(mut p,']')
+            close(mut p,m,a,N_COMPUTEDKEY)
+            return F_COMPUTED
+        }
+        _ => bad(mut p,D_IDENTIFIER)
+    }
+    0
+}
+
+@inline(always)
+priv fn accessor(mut p: Parser) -> u32 {
+    if p.token_flags == 0 && (p.k == T_GET || p.k == T_SET) {
+        if quick_key_start(mut p) {
+            let op = p.k
+            bump(mut p)
+            return typed(op)
+        }
+    }
+    0
+}
+@inline(always)
+priv fn async_modifier(mut p: Parser) -> u32 {
+    if p.token_flags == 0 && p.k == T_ASYNC {
+        let t = ahead(mut p,true)
+        if key_start(t) || t == '*' { bump(mut p); return F_ASYNC }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn object(mut p: Parser, pattern: bool, lexical: bool) {
+    let a = p.at.to_u64()
+    let first = next_id(p)
+    let ctx = p.ctx
+    p.ctx &= ~NO_IN
+    bump(mut p)
+    let trailing: u32 = 0
+    while p.k != '}' && p.k != T_EOF {
+        if p.k == ';' || declaration_after_gap(mut p) { break }
+        let m = next_id(p)
+        let pos = p.at.to_u64()
+        // A word immediately followed by a colon is already a complete
+        // property name. Skip modifier speculation and the colon token.
+        if !pattern && word(p.k) && ch(p.src,p.end.to_u64()) == 58 {
+            leaf(mut p,pos,p.end.to_u64(),N_NAME | p.token_flags)
+            p.end += 1
+            bump(mut p)
+            expr(mut p,ASSIGN)
+            close(mut p,m,pos,N_PROPERTY)
+        } else if eat(mut p,T_ELLIPSIS) {
+            if pattern {
+                if lexical && p.k == T_LET { error_at(mut p,D_DECLARATION) }
+                id(mut p,N_BINDING)
+                close(mut p,m,pos,N_REST)
+                break
+            }
+            expr(mut p,ASSIGN)
+            close(mut p,m,pos,N_SPREAD)
+        } else {
+            let flags: u32 = 0
+            if !pattern {
+                flags = async_modifier(mut p)
+                if flags == 0 { flags = accessor(mut p) }
+                if eat(mut p,'*') { flags |= F_GENERATOR }
+            }
+            let k = p.k
+            let key_id = next_id(p)
+            flags |= key(mut p,false)
+            if !pattern && (p.k == '(' || (p.ts && p.k == '<')) {
+                method_tail(mut p,flags,false,false)
+                close(mut p,m,pos,N_METHOD | flags)
+            } else {
+                if (flags & ~F_COMPUTED) != 0 { error_at(mut p,D_UNEXPECTED) }
+                if eat(mut p,':') {
+                    if pattern {
+                        let value = next_id(p)
+                        let va = p.at.to_u64()
+                        binding(mut p,lexical)
+                        if eat(mut p,'=') {
+                            expr(mut p,ASSIGN)
+                            close(mut p,value,va,N_DEFAULTPATTERN)
+                        }
+                    } else { expr(mut p,ASSIGN) }
+                } else {
+                    if !identifier(k) { expected(mut p,':') }
+                    flags |= F_SHORTHAND
+                    if identifier(k) && key_id < next_id(p) {
+                        if lexical && k == T_LET { problem(mut p,D_DECLARATION,pos,p.prev.to_u64(),0) }
+                        check_name(mut p,k,pattern,pos,p.prev.to_u64())
+                        let tag = if pattern { N_BINDING } else { N_IDENTIFIER }
+                        set_tag(mut p,key_id,tag | (p.out.nodes[key_id].tag & F_ESCAPED))
+                    }
+                    if eat(mut p,'=') {
+                        expr(mut p,ASSIGN)
+                        flags |= F_DEFINITE
+                        if !pattern { p.cover.push(next_id(p).to_u32()) }
+                    }
+                }
+                close(mut p,m,pos,flags | if pattern { N_BINDINGPROPERTY } else { N_PROPERTY })
+            }
+        }
+        if !eat(mut p,',') { break }
+        if p.k == '}' { trailing = F_TRAILING }
+        progress(mut p,pos)
+    }
+    need(mut p,'}')
+    close(mut p,first,a,trailing | if pattern { N_OBJECTPATTERN } else { N_OBJECT })
+    p.ctx = ctx
+}
+
+priv fn params(mut p: Parser, allow_this: bool, allow_decorators: bool, signature: bool) -> u32 {
+    let m = next_id(p)
+    let a = p.at.to_u64()
+    let ctx = p.ctx
+    p.ctx = (ctx & ~NO_IN) | IN_PARAMS
+    need(mut p,'(')
+    let count: u32 = 0
+    let trailing: u32 = 0
+    while p.k != ')' && p.k != T_EOF {
+        let first = next_id(p)
+        let pos = p.at.to_u64()
+        let f: u32 = 0
+        if p.ts {
+            if p.k == '@' {
+                if !allow_decorators { error_at(mut p,D_MODIFIER) }
+                trailing |= F_DECORATED
+                decorators(mut p)
+            }
+            while modifier_token(p.k) && identifier(ahead(mut p,true)) {
+                if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+                token(mut p,N_QUALIFIER | typed(p.k))
+            }
+        }
+        let start = next_id(p)
+        let rest_at = p.at.to_u64()
+        let rest = eat(mut p,T_ELLIPSIS)
+        if rest { f |= F_GENERATOR }
+        let this_param = p.ts && p.k == T_THIS
+        if this_param {
+            // TypeScript erases this special parameter even when escaped.
+            if !allow_this || rest || count > 0 || first != m || start != first { error_at(mut p,D_PARAMETER) }
+            token(mut p,N_THIS)
+            if p.k == '?' { error_at(mut p,D_PARAMETER) }
+        } else if signature && p.k == T_AWAIT {
+            // A type-member parameter introduces no runtime binding.
+            token(mut p,N_BINDING)
+        } else { binding(mut p,false) }
+        if rest { close(mut p,start,rest_at,N_REST) }
+        if p.ts {
+            if eat(mut p,'?') { f |= F_OPTIONAL }
+            if p.k == ':' { annotation(mut p,false) }
+        }
+        if eat(mut p,'=') {
+            f |= F_INITIALIZER
+            if this_param || rest || (f & F_OPTIONAL) != 0 { error_at(mut p,D_PARAMETER) }
+            expr(mut p,ASSIGN)
+        }
+        close(mut p,first,pos,(if this_param { N_THISPARAMETER } else { N_PARAMETER }) | f)
+        if !this_param { count += 1 }
+        if !eat(mut p,',') { break }
+        if rest && (!p.ts || p.k != ')') { error_at(mut p,D_PARAMETER); break }
+        if p.k == ')' { trailing |= F_TRAILING; break }
+        progress(mut p,pos)
+    }
+    need(mut p,')')
+    p.ctx = ctx
+    close(mut p,m,a,N_PARAMETERS | trailing)
+    count
+}
+
+@inline(always)
+priv fn function_context(parent: u32, flags: u32, arrow: bool) -> u32 {
+    let ctx = ALLOW_RETURN | (parent & (STRICT | IN_CLASS | AMBIENT | TS_CAPTURE))
+    if (flags & F_ASYNC) != 0 { ctx |= ALLOW_AWAIT }
+    if (flags & F_GENERATOR) != 0 { ctx |= ALLOW_YIELD }
+    if arrow { ctx |= parent & (ALLOW_NEW_TARGET | IN_METHOD | SUPER_CALL | NO_ARGUMENTS) }
+    else { ctx |= ALLOW_NEW_TARGET }
+    ctx
+}
+priv fn body_or_overload(mut p: Parser, overload: bool) {
+    if p.k == '{' {
+        let base = p.label_base
+        p.label_base = p.labels.len()
+        block(mut p,true)
+        p.label_base = base
+    } else if p.ts && (overload || flag(p,AMBIENT)) { semicolon(mut p) }
+    else { expected(mut p,'{') }
+}
+priv fn method_tail(mut p: Parser, f: u32, overload: bool, derived_ctor: bool) {
+    let old = p.ctx
+    p.ctx = function_context(old,f,false) | IN_METHOD
+    if derived_ctor { p.ctx |= SUPER_CALL }
+    if p.ts && p.k == '<' { type_params(mut p,local_declaration(old)) }
+    let count = params(mut p,true,overload,false)
+    let op = (f >> 8) & 255
+    if (op == T_GET && count > 0) || (op == T_SET && (count != 1 ||
+        (next_id(p) >= 2 && p.out.nodes[next_id(p)-2].has(F_GENERATOR)))) { error_at(mut p,D_PARAMETER) }
+    if p.ts && p.k == ':' { annotation(mut p,true) }
+    body_or_overload(mut p,overload)
+    p.ctx = old
+}
+priv fn function(mut p: Parser, first: u64, a: u64, flags: u32, decl: bool, anonymous: bool) {
+    let old = p.ctx
+    let f = flags
+    need(mut p,T_FUNCTION)
+    if eat(mut p,'*') { f |= F_GENERATOR }
+    if !decl { p.ctx = function_context(old,f,false) }
+    if identifier(p.k) || !anonymous { id(mut p,N_BINDING) }
+    p.ctx = function_context(old,f,false)
+    if p.ts && p.k == '<' { type_params(mut p,local_declaration(old)) }
+    let _count: u32 = params(mut p,true,false,false)
+    if p.ts && p.k == ':' { annotation(mut p,true) }
+    body_or_overload(mut p,decl)
+    p.ctx = old
+    close(mut p,first,a,f | if decl { N_FUNCTIONDECLARATION } else { N_FUNCTION })
+}
+
+priv fn arrow_body(mut p: Parser, first: u64, a: u64, flags: u32) {
+    let old = p.ctx
+    p.ctx = function_context(old,flags,true)
+    need(mut p,T_ARROW)
+    if p.k == '{' { body_or_overload(mut p,false) }
+    else { p.ctx |= old & (NO_IN | IN_CONSEQUENT); expr(mut p,ASSIGN) }
+    p.ctx = old
+    close(mut p,first,a,N_ARROW | flags)
+}
+
+// Short disproof for ordinary groups. Use a transaction on ambiguity.
+@overflow(wrap)
+priv fn could_arrow(mut p: Parser) -> bool {
+    let s = p.src
+    let at = p.end.to_u64()
+    let ts = p.ts
+    let i = at
+    // Five complete vectors. Skip only bytes that the scalar probe
+    // ignores, then let it resolve the first cue and update far.
+    let stop = at + 160
+    while i+32 <= s.len() && i < stop {
+        let x = std.simd.u8x32.load(s,i)
+        let mask = ((x == std.simd.u8x32.splat(34)) | (x == std.simd.u8x32.splat(39)) |
+                    (x == std.simd.u8x32.splat(40)) | (x == std.simd.u8x32.splat(41)) |
+                    (x == std.simd.u8x32.splat(47)) | (x == std.simd.u8x32.splat(61)) |
+                    (x == std.simd.u8x32.splat(96))).bitmask()
+        if mask == 0 { i += 32; continue }
+        i += mask.trailing_zeros().to_u64()
+        break
+    }
+    while i < s.len() && i < stop {
+        let c = s[i]
+        if c == ')' {
+            i += 1
+            while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+            let b = ch(s,i)
+            if p.capture && i+1 > p.far { p.far = i+1 }
+            return b == '=' || b == '/' || b >= 128 || b == 11 || b == 12 || (ts && (b == ':' || b == '\n' || b == '\r'))
+        }
+        if c == '(' || c == '/' || c == 96 || c == '\'' || c == '"' || c == '=' {
+            if p.capture && i+1 > p.far { p.far = i+1 }
+            return true
+        }
+        i += 1
+    }
+    if p.capture && i > p.far { p.far = i }
+    true
+}
+// At assignment precedence in TSX, the first generic parameter can commit
+// an async arrow even before the parser knows whether its body is present.
+// A qualified or nested type on its left still permits an ordinary call.
+@inline(never)
+priv fn definite_async(mut p: Parser) -> bool {
+    let m = mark(p)
+    p.trial += 1
+    bump(mut p)
+    bump(mut p)
+    if p.k == T_CONST { bump(mut p) }
+    let yes = false
+    if identifier(p.k) {
+        bump(mut p)
+        yes = p.k == ',' || p.k == '='
+        if p.k == T_EXTENDS {
+            bump(mut p)
+            yes = p.k != '=' && p.k != '>' && p.k != '/'
+        }
+    }
+    p.trial -= 1
+    rewind(mut p,m)
+    yes
+}
+priv fn arrow_head(mut p: Parser, async_flag: bool, generic: bool, conditional: bool, forced: bool) -> bool {
+    if async_flag { bump(mut p) }
+    if generic {
+        if p.k != '<' { return false }
+        let ok_tsx = type_params(mut p,local_declaration(p.ctx))
+        if p.jsx && !ok_tsx { return false }
+        // An unambiguous TSX async head requires its parameter list.
+        if forced && p.k != '(' { expected(mut p,'('); return false }
+    }
+    if p.k == '(' {
+        if async_flag && !forced && (memo_negative(p,p.at.to_u64(),NON_ARROW) || !could_arrow(mut p)) { return false }
+        let _c: u32 = params(mut p,false,false,false)
+        if p.ts && p.k == ':' && possible_return(mut p,conditional) {
+            let saved = mark(p)
+            annotation(mut p,true)
+            if (p.discover || p.ordinary_first) && (p.k != T_ARROW || p.lf) { rewind(mut p,saved) }
+        }
+    } else if async_flag && identifier(p.k) && !generic {
+        let j = next_id(p)
+        let from = p.at.to_u64()
+        id(mut p,N_BINDING)
+        close(mut p,j,from,N_PARAMETER)
+        close(mut p,j,from,N_PARAMETERS)
+    } else { return false }
+    p.k == T_ARROW && !p.lf
+}
+
+// A failed arrow head may already contain the complete parenthesized
+// assignment. Only reuse a single ordinary binding with exactly one initializer.
+// This avoids reparsing its descendants at every surrounding pair of parentheses.
+priv fn reuse_default(mut p: Parser, saved: Mark) -> bool {
+    let first = saved.nodes
+    let end = next_id(p)
+    if end < first+4 || last(p).tag != N_PARAMETERS || p.out.diagnostics.len() != saved.errors { return false }
+    let param = p.out.nodes[end-2]
+    let name = p.out.nodes[first]
+    let value = p.out.nodes[end-3]
+    if param.first.to_u64() != first || param.tag != (N_PARAMETER | F_INITIALIZER) || name.kind() != N_BINDING ||
+        value.first.to_u64() != first+1 || value.kind() == N_TYPEANNOTATION { return false }
+    set_tag(mut p,first,N_IDENTIFIER | (name.tag & F_ESCAPED))
+    set_tag(mut p,end-2,N_ASSIGNMENT | typed('='))
+    set_tag(mut p,end-1,N_PARENTHESES)
+    true
+}
+
+// On the last, heap-only attempt, try the ordinary interpretation of
+// ambiguous calls and groups. A complete, valid ordinary subtree still
+// has to pass the arrow suffix check. Recovery may retain diagnosed
+// children instead of repeatedly reparsing one error in each outer list.
+priv fn ordinary_head(mut p: Parser, async_flag: bool, generic: bool) -> bool {
+    if generic && !async_flag { return false }
+    if async_flag {
+        let first = next_id(p)
+        let a = p.at.to_u64()
+        token(mut p,N_IDENTIFIER)
+        if generic {
+            if p.k != '<' { return false }
+            let success = try_type_args(mut p,ASSIGN)
+            if !success { return false }
+        }
+        if p.k != '(' { return false }
+        let args = arguments(mut p,')',false)
+        close(mut p,first,a,N_CALL | args)
+    } else {
+        parentheses(mut p)
+    }
+    if p.k == T_ARROW && !p.lf { return false }
+    if p.ts && p.k == ':' && possible_return(mut p,(p.ctx & IN_CONSEQUENT) != 0) {
+        // Closed lists can all recover at a single unexpected colon.
+        // Reuse an unsuccessful, diagnostic-free annotation probe only
+        // on an already damaged path with the same context and more room.
+        if p.at == p.rejected_at && p.ctx == p.rejected_ctx && p.depth <= p.rejected_depth &&
+            !p.out.diagnostics.is_empty() { return true }
+        let saved = mark(p)
+        annotation(mut p,true)
+        let done = p.k != T_ARROW || p.lf
+        if done && saved.errors > 0 && p.out.diagnostics.len() == saved.errors && !p.out.stopped {
+            p.rejected_at = saved.at.to_u32()
+            p.rejected_ctx = saved.ctx
+            p.rejected_depth = p.depth
+        }
+        rewind(mut p,saved)
+        return done
+    }
+    true
+}
+
+priv fn try_arrow(mut p: Parser, async_flag: bool, generic: bool) -> bool {
+    // Inside a trial or the explicit stack keep the complete type probe.
+    // The recovery and role-discovery passes depend on its rewind debt.
+    if !async_flag && generic && p.jsx && !p.out.heap && p.trial == 0 && p.k == '<' && rules_out_tsx_arrow(mut p) { return false }
+    if !async_flag && !generic && (memo_negative(p,p.at.to_u64(),NON_ARROW) || !could_arrow(mut p)) { return false }
+    let saved = mark(p)
+    let forced = async_flag && generic && p.jsx && definite_async(mut p)
+    if async_flag && generic && p.jsx && !forced { return false }
+    if p.ordinary_first && !forced && !memo_negative(p,saved.at,PREFER_PARAMS) {
+        p.trial += 1
+        let done = ordinary_head(mut p,async_flag,generic)
+        p.trial -= 1
+        if p.out.stopped { return false }
+        if done && (p.out.diagnostics.len() == saved.errors || p.recovered > saved.errors || recovered_group(p)) {
+            seal_diagnostics(mut p,saved.errors)
+            return true
+        }
+        if !done && (p.recovered > saved.errors || (saved.errors > 0 && p.debt > p.src.len()*4+2048)) && (p.k == T_ARROW || p.k == ':') && next_id(p) > saved.nodes {
+            // The child has already committed a diagnostic. Keep the damaged
+            // head explicitly marked and synchronize at the real arrow.
+            set_tag(mut p,next_id(p)-1,N_PARAMETERS | F_INVALID)
+            if p.k == ':' { annotation(mut p,true) }
+            seal_diagnostics(mut p,saved.errors)
+            if p.k == T_ARROW && !p.lf {
+                let flags = if async_flag { F_ASYNC } else { 0 }
+                arrow_body(mut p,saved.nodes,saved.at,flags)
+            }
+            return true
+        }
+        rewind(mut p,saved)
+        if p.out.stopped { return false }
+    }
+    let f = if async_flag { F_ASYNC } else { 0 }
+    p.trial += 1
+    p.ctx = function_context(saved.ctx,f,true) | (saved.ctx & (ALLOW_AWAIT | ALLOW_YIELD | STATIC_INIT))
+    // A containing TS namespace uses await as a possible value name even
+    // though the source file itself is an ES module. Preserve that role in
+    // non-async default arguments without enabling outer await expressions.
+    if !async_flag && (saved.ctx & IN_TS_BODY) != 0 { p.ctx &= ~ALLOW_AWAIT }
+    let success = arrow_head(mut p,async_flag,generic,(saved.ctx & IN_CONSEQUENT) != 0,forced)
+    p.trial -= 1
+    p.ctx = saved.ctx
+    if success && p.out.heap && saved.at < p.negative.len() { p.negative[saved.at] |= PREFER_PARAMS }
+    if success && (forced || p.ordinary_first || p.discover || p.out.diagnostics.len() == saved.errors || typed_head_error(p,saved)) {
+        seal_diagnostics(mut p,saved.errors)
+        arrow_body(mut p,saved.nodes,saved.at,f)
+        return true
+    }
+    if !p.out.stopped && (forced || (p.ordinary_first && !success && next_id(p) > saved.nodes &&
+        p.out.diagnostics.len() > saved.errors && (last(p).kind() == N_PARAMETERS || last(p).kind() == N_TYPEANNOTATION))) {
+        seal_diagnostics(mut p,saved.errors)
+        // Defer the missing arrow until surrounding speculative heads settle.
+        leaf(mut p,p.prev.to_u64(),p.prev.to_u64(),N_ERROR)
+        if saved.errors == p.out.diagnostics.len() { p.cover.push(next_id(p).to_u32()) }
+        close(mut p,saved.nodes,saved.at,N_ARROW | f | F_INVALID)
+        return true
+    }
+    if !async_flag && !generic && !success && !p.out.stopped && reuse_default(mut p,saved) { return true }
+    if p.discover && !success && !p.out.stopped && (async_flag || !generic) && next_id(p) > saved.nodes &&
+        last(p).kind() == N_PARAMETERS {
+        set_tag(mut p,next_id(p)-1,if async_flag { N_CALL } else { N_PARENTHESES })
+        return true
+    }
+    rewind(mut p,saved)
+    false
+}

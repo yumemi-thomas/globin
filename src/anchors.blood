@@ -1,0 +1,64 @@
+namespace globin
+
+// One record per independently restartable statement, in postorder. No
+// source pointers. id is the statement root. from is the previous token's
+// end, before trivia. reach is an exclusive high-water mark for dependencies
+// of the earlier parse. Depth is saved in the low eight state bits.
+@derive(Copy, Eq)
+priv struct Anchor {
+    id: u32
+    from: u32
+    reach: u32
+    state: u32
+    debt: u32
+}
+priv const A_FIRST: u32 = 256
+priv const A_PROGRAM: u32 = 512
+priv const A_PROLOGUE: u32 = 1024
+priv const A_DEPTH: u32 = 255
+// The low 11 bits encode entry depth and list flags. The remaining
+// bits hold the lexical context. A complete subtree owns all speculative
+// rewinds between the start and end of its statement.
+priv const A_CONTEXT: u32 = 11
+@inline(always)
+priv fn anchor_context(a: Anchor) -> u32 { a.state >> A_CONTEXT }
+
+@inline(always)
+priv fn observe(p: Parser, first: bool) -> u64 {
+    // One ordinary token of lookahead. Include room for a punctuator
+    // continuation, UTF-8 scalar or HTML comment opener. At a list entry
+    // the token is freshly lexed by the list itself. A prior probe still
+    // wins, even one made by a speculative enclosing grammar production.
+    let reach = if !first && p.end.to_u64()+8 > p.far { p.end.to_u64()+8 } else { p.far }
+    (reach << 32) | p.prev.to_u64()
+}
+
+@inline(never)
+priv fn remember(mut p: Parser, edge: u64, debt_at: u64, first: u64, program: bool, module_body: bool, prologue: bool, head: bool) {
+    if !p.out.diagnostics.is_empty() || p.out.stopped || p.trial != 0 || p.deferred != 0 ||
+        p.colon_stop != 0 || p.label_base != p.labels.len() || flag(p,IN_CONSEQUENT) ||
+        (!program && module_body) || next_id(p) <= first || last(p).first.to_u64() != first ||
+        last(p).end.to_u64() != p.prev.to_u64() { return }
+    let state = p.depth | (p.ctx << A_CONTEXT)
+    if head { state |= A_FIRST }
+    if program { state |= A_PROGRAM }
+    if prologue { state |= A_PROLOGUE }
+    p.anchors.push(Anchor {id:(next_id(p)-1).to_u32(),from:(edge & 0xffffffff).to_u32(),
+        reach:(edge>>32).to_u32(),state,debt:(p.debt-debt_at).to_u32()})
+}
+
+@inline(never)
+priv fn rollback_anchors(mut p: Parser, nodes: u64) {
+    // Never rewind far. A failed speculative read is still a dependency.
+    if p.end.to_u64()+8 > p.far { p.far = p.end.to_u64()+8 }
+    while !p.anchors.is_empty() && p.anchors[p.anchors.len()-1].id.to_u64() >= nodes {
+        p.anchors.truncate(p.anchors.len()-1)
+    }
+}
+priv fn shift_chain_anchors(mut p: Parser, split: u64) {
+    let j = p.anchors.len()
+    while j > 0 && p.anchors[j-1].id.to_u64() >= split {
+        j -= 1
+        p.anchors[j].id += 1
+    }
+}

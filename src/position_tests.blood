@@ -1,0 +1,21 @@
+namespace globin
+
+test "byte positions map to UTF-16 across line endings and checkpoint boundaries" {
+    let s = "x\r\ny\rz\nα\u{2028}🦋\u{2029}z"
+    let index = index_source(s)
+    let at = index.locate(s,3) ?? Position {}
+    assert at.line == 1 && at.column == 0
+    let b = index.locate(s,9) ?? Position {}
+    assert b.line == 3 && b.column == 1 && b.byte_column == 2
+    let c = index.locate(s,16) ?? Position {}
+    assert c.line == 4 && c.column == 2 && c.byte_column == 4
+    let d = index.locate(s,20) ?? Position {}
+    assert d.line == 5 && d.column == 1
+    assert index.locate(s,21).is_none()
+    let text = ""
+    for _ in 0..255 { text.push("a") }
+    text.push("🐞")
+    let m = index_source(text)
+    for i in 256..259 { assert m.locate(text,i.to_u32()).is_none() }
+    assert (m.locate(text,259) ?? Position {}).column == 257
+}

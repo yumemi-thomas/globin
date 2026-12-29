@@ -1,0 +1,141 @@
+namespace globin
+
+@inline(always) @overflow(wrap)
+priv fn find_line(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i + 16 <= s.len() {
+        let x = std.simd.u8x16.load(s,i)
+        let m = ((x == std.simd.u8x16.splat('\n')) | (x == std.simd.u8x16.splat('\r')) |
+            (x == std.simd.u8x16.splat(0xe2))).bitmask()
+        if m != 0 {
+            i += m.trailing_zeros().to_u64()
+            if s[i] != 0xe2 || line_unicode(s,i) { return i }
+            i += 1
+        } else { i += 16 }
+    }
+    while i < s.len() {
+        let c = s[i]
+        if c == '\r' || c == '\n' || (c == 0xe2 && line_unicode(s,i)) { break }
+        i += 1
+    }
+    i
+}
+@overflow(wrap)
+priv fn comment(mut p: Parser, a: u64, kind: u32) -> u64 {
+    let s = p.src
+    let i = a+2
+    if kind == C_BLOCK {
+        let closed = false
+        let nl = p.lf
+        while i < s.len() {
+            if nl {
+                i = comment_end(s,i)
+                if i < s.len() { i += 2; closed = true }
+                break
+            }
+            if i + 16 <= s.len() {
+                let x = std.simd.u8x16.load(s,i)
+                let events = ((x == std.simd.u8x16.splat('*')) | (x == std.simd.u8x16.splat(0xe2))).bitmask()
+                let stop = (events | 65536).trailing_zeros().to_u64()
+                let lines = ((x == std.simd.u8x16.splat('\n')) | (x == std.simd.u8x16.splat('\r'))).bitmask()
+                if lines.trailing_zeros().to_u64() < stop { nl = true }
+                i += stop
+                if stop == 16 { continue }
+            }
+            let c = s[i]
+            if c == '*' && ch(s,i+1) == '/' { i += 2; closed = true; break }
+            if c == '\r' || c == '\n' || (c == 0xe2 && line_unicode(s,i)) { nl = true }
+            i += 1
+        }
+        p.lf = nl
+        if !closed { problem(mut p,D_UNTERMINATED_COMMENT,a,i,0) }
+    } else {
+        i = find_line(s,i)
+    }
+    p.out.comments.push(Comment { start: a.to_u32(), end: i.to_u32(), kind })
+    i
+}
+
+@overflow(wrap)
+priv fn skip(mut p: Parser, a: u64) -> u64 {
+    let i = a
+    while i < p.src.len() {
+        let c = p.src[i]
+        if c == ' ' { i = spaces(p.src,i); continue }
+        if c == '\t' { i = tabs(p.src,i); continue }
+        if c == 11 || c == 12 { i += 1; continue }
+        if c == '\n' || c == '\r' { p.lf = true; i += 1; continue }
+        if c == '/' {
+            let b = ch(p.src,i+1)
+            if b == '/' || b == '*' {
+                i = comment(mut p,i,if b == '*' { C_BLOCK } else { C_LINE })
+                continue
+            }
+        } else if c >= 0xc0 {
+            let cp = scalar(p.src,i)
+            if white_unicode(cp) {
+                if cp == 0x2028 || cp == 0x2029 { p.lf = true }
+                i += width(c)
+                continue
+            }
+        } else if c == '#' && i == 0 && ch(p.src,1) == '!' {
+            i = comment(mut p,i,C_HASHBANG)
+            continue
+        } else if !p.module &&
+            ((c == '<' && ch(p.src,i+1) == '!' && ch(p.src,i+2) == '-' && ch(p.src,i+3) == '-') ||
+             (c == '-' && (p.lf || p.prev.to_u64() == 0) && ch(p.src,i+1) == '-' && ch(p.src,i+2) == '>')) {
+            i = comment(mut p,i,C_LINE)
+            continue
+        }
+        break
+    }
+    i
+}
+
+// Skip runs of ordinary ASCII spaces a word at a time.
+@inline(always) @overflow(wrap)
+priv fn spaces(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i+8 <= s.len() {
+        let x = std.bytes.load_u64_le(s,i) ^ 0x2020202020202020
+        if x != 0 { return i+(x.trailing_zeros()>>3) }
+        i += 8
+    }
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    i
+}
+
+// Once line termination is known, only adjacent star and slash matter.
+// Overlapping loads include pairs that straddle a vector boundary.
+@inline(always) @overflow(wrap)
+priv fn comment_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i+33 <= s.len() {
+        let a = std.simd.u8x16.load(s,i)
+        let b = std.simd.u8x16.load(s,i+1)
+        let c = std.simd.u8x16.load(s,i+16)
+        let d = std.simd.u8x16.load(s,i+17)
+        let low = ((a == std.simd.u8x16.splat('*')) & (b == std.simd.u8x16.splat('/'))).bitmask()
+        let hi = ((c == std.simd.u8x16.splat('*')) & (d == std.simd.u8x16.splat('/'))).bitmask()
+        let m = low | hi<<16
+        if m != 0 { return i+m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i+1 < s.len() {
+        if s[i] == '*' && s[i+1] == '/' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+@inline(always) @overflow(wrap)
+priv fn tabs(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i+8 <= s.len() {
+        let x = std.bytes.load_u64_le(s,i) ^ 0x0909090909090909
+        if x != 0 { return i+(x.trailing_zeros()>>3) }
+        i += 8
+    }
+    while i < s.len() && s[i] == '\t' { i += 1 }
+    i
+}

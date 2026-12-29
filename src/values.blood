@@ -1,0 +1,193 @@
+namespace globin
+
+/// Bytes inside a quoted literal, digits of a BigInt with any radix prefix, or the
+/// original spelling. Check F_ESCAPED to decide whether decoding changes the text.
+pub fn Node.content(n: Node, source: [u8]) -> [u8] {
+    let s = n.raw(source)
+    let k = n.kind()
+    if (k == N_STRING || k == N_JSXSTRING) && s.len() >= 2 &&
+        s[0] == s[s.len()-1] { return s[1..s.len()-1] }
+    if k == N_PRIVATENAME && s.len() > 0 { return s[1..s.len()] }
+    if k == N_BIGINT && s.len() > 0 { return s[0..s.len()-1] }
+    s
+}
+
+@inline
+priv fn spelling(n: Node, src: [u8], expected: str) -> bool {
+    if !n.has(F_ESCAPED) { return n.content(src).eq(expected) }
+    let tmp = std.bytes.Bytes.new()
+    n.decode_into(src,mut tmp) && tmp.view_of().eq(expected)
+}
+
+@overflow(wrap)
+priv fn entity(s: [u8], mut i: u64) -> u32 {
+    let j = i
+    if ch(s,j) == '#' {
+        j += 1
+        let hex = ch(s,j) == 'x'
+        if hex { j += 1 }
+        let from = j
+        let base: u32 = if hex { 16 } else { 10 }
+        let cp: u32 = 0
+        while j < s.len() {
+            let d = digit(s[j])
+            if d >= base { break }
+            cp = cp * base + d
+            if cp > 0x10ffff { return INVALID_CP }
+            j += 1
+        }
+        if j == from || ch(s,j) != ';' { return INVALID_CP }
+        i = j+1
+        return cp
+    }
+    while j < s.len() && j-i <= 8 && name_part(s[j]) { j += 1 }
+    if ch(s,j) != ';' { return INVALID_CP }
+    let cp = entity_name(s[i..j])
+    if cp == 0 { return INVALID_CP }
+    i = j+1
+    cp
+}
+
+/// Write the cooked JS value as WTF-8. Paired surrogates become a single Unicode scalar.
+/// A tagged template chunk with no cooked value returns false. Text is never memoized.
+@overflow(wrap)
+pub fn Node.decode_into(n: Node, source: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if n.has(F_INVALID) { return false }
+    let s = n.content(source)
+    let kind = n.kind()
+    if kind == N_BIGINT {
+        for c in s { if c != '_' { out.push_byte(c) } }
+        return true
+    }
+    if !n.has(F_ESCAPED) { out.push_bytes(s); return true }
+    let jsx_text = kind == N_JSXTEXT
+    let is_jsx = jsx_text || kind == N_JSXSTRING
+    let quasi_text = kind == N_TEMPLATEPART
+    let i: u64 = 0
+    let high: u32 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        let cp = c.to_u32()
+        if c == '\\' && !is_jsx {
+            cp = escaped(s,mut i,quasi_text)
+            if cp == NO_CP { continue }
+            if cp == INVALID_CP { return false }
+        } else if c == '&' && is_jsx {
+            let value = entity(s,mut i)
+            if value != INVALID_CP { cp = value }
+        } else if c == '\r' && (quasi_text || jsx_text) {
+            // JSX preserves a bare carriage return. A template normalizes
+            // both forms. Entity references are never source line breaks.
+            if ch(s,i) == '\n' { i += 1; cp = 10 }
+            else if quasi_text { cp = 10 }
+        } else {
+            if high != 0 { encode(mut out,high); high = 0 }
+            out.push_byte(c)
+            continue
+        }
+        if high != 0 {
+            if cp >= 0xdc00 && cp <= 0xdfff {
+                cp = 0x10000 + ((high - 0xd800) << 10) + (cp - 0xdc00)
+            } else { encode(mut out,high) }
+            high = 0
+        }
+        if cp >= 0xd800 && cp <= 0xdbff { high = cp }
+        else { encode(mut out,cp) }
+    }
+    if high != 0 { encode(mut out,high) }
+    true
+}
+
+/// Convenience for Unicode consumers. Use decode_into for a lone JS surrogate.
+pub fn Node.text(n: Node, source: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    if !n.decode_into(source,mut b) { return .None }
+    (try b.to_str()).ok()
+}
+
+// Round binary/octal/hex integer literals once. Track the first 54 significant
+// bits and a sticky bit to distinguish exact halfway cases from larger remainders.
+@overflow(wrap)
+priv fn based(s: [u8], step: u64) -> f64 {
+    let bits: u64 = 0
+    let len: u64 = 0
+    let sticky = false
+    for c in s {
+        if c == '_' { continue }
+        let d = digit(c).to_u64()
+        if len == 0 && d == 0 { continue }
+        if len < 54 {
+            bits = (bits << step) | d
+            if len == 0 { len = 64 - bits.leading_zeros() }
+            else { len += step }
+            if len > 54 {
+                let excess = len - 54
+                sticky = (bits & ((1u64 << excess)-1)) != 0
+                bits >>= excess
+            }
+        } else {
+            sticky = sticky || d != 0
+            len += step
+        }
+    }
+    if len <= 53 { return bits.to_f64() }
+    if len > 1024 { return std.f64.from_bits(0x7ff0000000000000) }
+    let sig = bits >> 1
+    if (bits & 1) != 0 && (sticky || (sig & 1) != 0) { sig += 1 }
+    std.f64.from_bits(((len + 1021) << 52) + sig)
+}
+@inline(always) @overflow(wrap)
+priv fn numeric(s: [u8], legacy: bool) -> f64 {
+    if legacy { return based(s,3) }
+    if s.len() == 1 { return (s[0]-48).to_f64() }
+    if s.len() >= 2 && s[0] == '0' {
+        let b = s[1] | 32
+        if b == 'x' { return based(s[2..s.len()],4) }
+        if b == 'b' { return based(s[2..s.len()],1) }
+        if b == 'o' { return based(s[2..s.len()],3) }
+    }
+    if s.len() <= 15 {
+        let v: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            let d = s[i] - '0'
+            if d > 9 { break }
+            v = v * 10 + d.to_u64()
+            i += 1
+        }
+        if i == s.len() { return v.to_f64() }
+    }
+    decimal_value(s)
+}
+@inline(never)
+priv fn decimal_value(s: [u8]) -> f64 {
+    for c in s {
+        if c == '_' {
+            let raw = std.bytes.Bytes.with_capacity(s.len())
+            for x in s { if x != '_' { raw.push_byte(x) } }
+            return std.num.parse_f64_bytes(raw.view_of()) ?? std.f64.from_bits(0x7ff8000000000000)
+        }
+    }
+    std.num.parse_f64_bytes(s) ?? std.f64.from_bits(0x7ff8000000000000)
+}
+pub fn Node.number(n: Node, source: [u8]) -> Option<f64> {
+    if n.kind() != N_NUMBER || n.has(F_INVALID) { return .None }
+    .Some(numeric(n.raw(source),n.has(F_PREFIX)))
+}
+pub fn Node.regexp_pattern(n: Node, source: [u8]) -> [u8] {
+    let raw = n.raw(source)
+    let j = raw.len()
+    while j > 1 {
+        j -= 1
+        if raw[j] == '/' { return raw[1..j] }
+    }
+    raw[0..0]
+}
+
+@inline(always)
+pub fn text_kind(k: u32) -> bool {
+    (k >= N_IDENTIFIER && k <= N_LABEL) || k == N_STRING || k == N_BIGINT || k == N_TEMPLATEPART ||
+    k == N_JSXNAME || k == N_JSXSTRING || k == N_JSXTEXT || k == N_TYPENAME || k == N_TYPEPREDICATENAME
+}

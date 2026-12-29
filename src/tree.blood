@@ -1,0 +1,252 @@
+namespace globin
+
+pub const MAX_SOURCE: u64 = 268435455
+
+/// A complete subtree is nodes[first..id+1]. All spans are half-open UTF-8 byte offsets.
+@repr(C) @derive(Copy, Eq)
+pub struct Node {
+    pub start: u32
+    pub end: u32
+    pub first: u32
+    pub tag: u32
+}
+
+@inline(always)
+pub fn Node.kind(n: Node) -> u32 { n.tag & 255 }
+@inline(always)
+pub fn Node.op(n: Node) -> u32 { (n.tag >> 8) & 255 }
+@inline(always)
+pub fn Node.has(n: Node, mask: u32) -> bool { (n.tag & mask) != 0 }
+pub fn Node.raw(n: Node, source: [u8]) -> [u8] { source[n.start.to_u64()..n.end.to_u64()] }
+
+pub const F_COMPUTED: u32 = 0x10000
+pub const F_OPTIONAL: u32 = 0x20000
+pub const F_ASYNC: u32 = 0x40000
+pub const F_GENERATOR: u32 = 0x80000
+pub const F_PREFIX: u32 = 0x100000
+pub const F_SHORTHAND: u32 = 0x200000
+pub const F_STATIC: u32 = 0x400000
+pub const F_TYPEONLY: u32 = 0x800000
+pub const F_DECLARE: u32 = 0x1000000
+pub const F_DEFINITE: u32 = 0x2000000
+pub const F_ESCAPED: u32 = 0x4000000
+pub const F_INVALID: u32 = 0x8000000
+pub const F_TRAILING: u32 = 0x10000000
+pub const F_SELF: u32 = 0x20000000
+pub const F_READONLY: u32 = 0x40000000
+// Legacy octal and non-octal decimal escapes on numeric and string literals.
+pub const F_LEGACY: u32 = F_DEFINITE
+// Parentheses belonging to assignment targets, preserved in the native tree.
+pub const F_TARGET: u32 = F_SELF
+pub const F_ANNEX: u32 = F_SELF
+// On namespaces, value-space declarations consist only of const enums.
+pub const F_CONSTONLY: u32 = F_PREFIX
+pub const F_CTOR: u32 = F_PREFIX
+pub const F_INITIALIZER: u32 = F_PREFIX
+pub const F_DECORATED: u32 = F_PREFIX
+pub const F_ABSTRACT: u32 = 0x80000000
+
+/// Text includes delimiters. owner is a node ID, or NO_OWNER in collect mode.
+@repr(C) @derive(Copy, Eq)
+pub struct Comment {
+    pub start: u32
+    pub end: u32
+    pub kind: u32
+    pub owner: u32 = 0xffffffff
+}
+pub const NO_OWNER: u32 = 0xffffffff
+pub const C_LINE: u32 = 1
+pub const C_BLOCK: u32 = 2
+pub const C_HASHBANG: u32 = 3
+
+@repr(C) @derive(Copy, Eq)
+pub struct Diagnostic {
+    pub start: u32
+    pub end: u32
+    pub code: u32
+    pub expected: u32 = 0
+}
+
+pub const D_UNEXPECTED: u32 = 1
+pub const D_EXPECTED: u32 = 2
+pub const D_IDENTIFIER: u32 = 3
+pub const D_ESCAPE: u32 = 4
+pub const D_UNTERMINATED_STRING: u32 = 5
+pub const D_UNTERMINATED_COMMENT: u32 = 6
+pub const D_NUMBER: u32 = 7
+pub const D_REGEX: u32 = 8
+pub const D_TEMPLATE: u32 = 9
+pub const D_SEMICOLON: u32 = 10
+pub const D_CONTEXT: u32 = 11
+pub const D_TARGET: u32 = 12
+pub const D_PARAMETER: u32 = 13
+pub const D_JSX: u32 = 14
+pub const D_TYPE: u32 = 15
+pub const D_DEPTH: u32 = 16
+pub const D_LIMIT: u32 = 17
+pub const D_UTF8: u32 = 18
+pub const D_STRICT: u32 = 19
+pub const D_DECLARATION: u32 = 20
+pub const D_OPERATOR: u32 = 21
+pub const D_COMMENT: u32 = 22
+pub const D_PATTERN: u32 = 23
+pub const D_MODULE: u32 = 24
+pub const D_JUMP: u32 = 25
+pub const D_DUPLICATE: u32 = 26
+pub const D_PRIVATE: u32 = 27
+pub const D_EXPORT: u32 = 28
+pub const D_MODIFIER: u32 = 29
+pub const D_PRIVATE_CHAIN: u32 = 30
+pub const D_REFERENCE: u32 = 31
+pub const D_RESOLUTION_MODE: u32 = 32
+pub const D_SKIPPED: u32 = 33
+pub const D_OPERAND: u32 = 34
+
+pub fn message(code: u32) -> str {
+    match code {
+        D_EXPECTED => "Expected a different token"
+        D_IDENTIFIER => "Invalid identifier or reserved word"
+        D_ESCAPE => "Invalid escape sequence"
+        D_UNTERMINATED_STRING => "Unterminated string"
+        D_UNTERMINATED_COMMENT => "Unterminated block comment"
+        D_NUMBER => "Invalid number"
+        D_REGEX => "Invalid regular expression literal"
+        D_TEMPLATE => "Unterminated template literal"
+        D_SEMICOLON => "Expected a semicolon or line break"
+        D_CONTEXT => "Invalid syntax in this context"
+        D_TARGET => "Invalid assignment target"
+        D_PARAMETER => "Invalid parameter list"
+        D_JSX => "Invalid JSX or mismatched closing tag"
+        D_TYPE => "Expected a type"
+        D_DEPTH => "Parser nesting limit reached"
+        D_LIMIT => "Parser resource limit reached"
+        D_UTF8 => "Invalid UTF-8"
+        D_STRICT => "Forbidden in strict mode"
+        D_DECLARATION => "Invalid declaration"
+        D_OPERATOR => "Invalid operator combination"
+        D_REFERENCE => "Invalid TypeScript reference directive"
+        D_SKIPPED => "Skipped punctuation during error recovery"
+        D_OPERAND => "Damaged or missing expression"
+        D_RESOLUTION_MODE => "Expected import or require as the resolution mode"
+        D_COMMENT => "Invalid comment"
+        D_PATTERN => "Invalid binding pattern"
+        D_MODULE => "Module declaration in an invalid position"
+        D_JUMP => "Invalid control transfer"
+        D_PRIVATE_CHAIN => "Optional chain cannot contain a private identifier in TypeScript"
+        D_PRIVATE => "Private name outside its declaring class"
+        D_MODIFIER => "Invalid declaration modifier or initializer"
+        D_EXPORT => "Exported binding not declared in this module"
+        D_DUPLICATE => "Duplicate declaration"
+        _ => "Unexpected token"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Language { Js, Ts, Jsx, Tsx, Dts }
+@derive(Copy, Eq)
+pub enum Goal { Script, Module, CommonJs }
+@derive(Copy, Eq)
+pub struct Options {
+    pub language: Language = .Js
+    pub goal: Goal = .Module
+    pub attach: bool = false
+    pub check: bool = false
+    pub max_depth: u32 = 65536
+    pub max_errors: u32 = 64
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    pub comments: Vec<Comment> = []
+    pub diagnostics: Vec<Diagnostic> = []
+    pub statements: u32 = 0
+    pub stopped: bool = false
+    pub heap: bool = false
+}
+pub fn Tree.ok(t: Tree) -> bool { !t.stopped && t.diagnostics.is_empty() }
+pub fn Tree.capacity_bytes(t: Tree) -> u64 {
+    16 * (t.nodes.cap() + t.comments.cap() + t.diagnostics.cap())
+}
+pub fn Tree.root(t: Tree) -> u32 { (t.nodes.len() - 1).to_u32() }
+
+/// Visit direct child indices in source order. Reuse out between requests.
+pub fn Tree.children(t: Tree, id: u32, mut out: Vec<u32>) {
+    out.clear()
+    let stop = t.nodes[id.to_u64()].first
+    let at = id
+    while at > stop {
+        at -= 1
+        out.push(at)
+        at = t.nodes[at.to_u64()].first
+    }
+    let n = out.len()
+    for i in 0..(n >> 1) { out.items.swap(i, n - 1 - i) }
+}
+
+/// A cyclic sibling list per non-leaf. Last child is always id-1, and its successor is first.
+/// This optional 4-byte index supports repeated source-order access without recursion.
+pub fn Tree.sibling_index(t: Tree) -> Vec<u32> {
+    let next = Vec.filled<u32>(t.nodes.len(), 0)
+    for i in 0..t.nodes.len() {
+        let stop = t.nodes[i].first.to_u64()
+        if stop == i { continue }
+        let last = i - 1
+        let pos = last
+        let prev = t.nodes[pos].first.to_u64()
+        while prev > stop {
+            next[prev - 1] = pos.to_u32()
+            pos = prev - 1
+            prev = t.nodes[pos].first.to_u64()
+        }
+        next[last] = pos.to_u32()
+    }
+    next
+}
+
+/// Iterative, source-order preorder cursor. Keep the input tree unchanged
+/// until this cursor is exhausted. Reuse the pending stack with reset().
+pub struct Preorder {
+    pending: Vec<u32> = []
+}
+pub fn Tree.preorder(t: Tree) -> Preorder {
+    let walk = Preorder {}
+    walk.reset(t)
+    move walk
+}
+pub fn Preorder.reset(mut w: Preorder, t: Tree) {
+    w.pending.clear()
+    if !t.nodes.is_empty() { w.pending.push(t.root()) }
+}
+@overflow(wrap)
+pub fn Preorder.next(mut w: Preorder, t: Tree) -> Option<u32> {
+    if w.pending.is_empty() { return .None }
+    let id = w.pending.pop() ?? 0
+    let stop = t.nodes[id.to_u64()].first
+    let j = id
+    while j > stop {
+        j -= 1
+        w.pending.push(j)
+        j = t.nodes[j.to_u64()].first
+    }
+    .Some(id)
+}
+
+/// A compact optional permutation from preorder ordinals to stable node IDs.
+/// Each previous sibling contributes exactly its contiguous subtree length.
+@overflow(wrap)
+pub fn Tree.preorder_index(t: Tree) -> Vec<u32> {
+    let ids = Vec.filled<u32>(t.nodes.len(),0)
+    if t.nodes.is_empty() { return move ids }
+    ids[0] = t.root()
+    for i in 0..ids.len() {
+        let root = ids[i]
+        let first = t.nodes[root.to_u64()].first
+        let end = root
+        while end > first {
+            let child = end-1
+            end = t.nodes[child.to_u64()].first
+            ids[i+1+(end-first).to_u64()] = child
+        }
+    }
+    move ids
+}

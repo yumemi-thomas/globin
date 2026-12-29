@@ -1,0 +1,151 @@
+namespace globin
+
+// Lazily compute only for export-as-namespace or attributed ambient modules.
+// Use TS source indicators without consulting package.json. An ECMAScript
+// module parse goal alone does not turn "*.css" into an augmentation.
+priv struct TypeContext {
+    constraints: Vec<u64> = []
+    bad_infer_start: u32 = NO_OWNER
+    nested_start: u32 = NO_OWNER
+    inspected: bool = false
+    external: bool = false
+}
+
+priv fn external_file(p: Parser, mut ctx: TypeContext) -> bool {
+    if ctx.inspected { return ctx.external }
+    ctx.inspected = true
+    let j = p.out.root()
+    while j > 0 {
+        j -= 1
+        let n = p.out.nodes[j.to_u64()]
+        let k = n.kind()
+        if k == N_IMPORT || k == N_EXPORT || k == N_EXPORTDEFAULT || k == N_EXPORTLIST ||
+            k == N_EXPORTALL || k == N_EXPORTEQUALS || (k == N_IMPORTEQUALS && j > n.first &&
+            p.out.nodes[j.to_u64()-1].kind() == N_EXTERNALMODULE) {
+            ctx.external = true
+            break
+        }
+        j = n.first
+    }
+    if !ctx.external {
+        for n in p.out.nodes {
+            if n.kind() == N_METAPROPERTY && n.op() == T_IMPORT { ctx.external = true; break }
+        }
+    }
+    ctx.external
+}
+
+priv fn resolution_value(n: Node, s: [u8]) -> bool {
+    n.kind() == N_STRING && (spelling(n,s,"import") || spelling(n,s,"require"))
+}
+
+// The grammar has already verified an outer {with: {...}} or {assert: {...}}
+// object. A runtime import call's second argument is an ordinary expression.
+priv fn type_import_attributes(mut p: Parser, id: u32) {
+    let object = item_kind(p.out,id,N_OBJECT)
+    if object == NO_OWNER || object < 2 { return }
+    let inner = object-2
+    let first = p.out.nodes[inner.to_u64()].first
+    let i = inner
+    while i > first {
+        i -= 1
+        let item = p.out.nodes[i.to_u64()]
+        if i > item.first {
+            let value = p.out.nodes[i.to_u64()-1]
+            if value.kind() != N_STRING || (spelling(p.out.nodes[item.first.to_u64()],p.src,"resolution-mode") &&
+                !resolution_value(value,p.src)) { scoped_error(mut p,D_MODULE,item) }
+        }
+        i = item.first
+    }
+}
+
+priv fn pattern_module(n: Node, src: [u8]) -> bool {
+    let cooked = std.bytes.Bytes.new()
+    if !n.decode_into(src,mut cooked) { return false }
+    let star = false
+    for b in cooked.view_of() {
+        if b == '*' {
+            if star { return false }
+            star = true
+        }
+    }
+    star
+}
+
+priv fn qualified_export(t: Tree, id: u32) -> bool {
+    let j = id
+    while true {
+        let n = t.nodes[j.to_u64()]
+        let k = n.kind()
+        if k == N_IDENTIFIER || k == N_CLASSDECLARATION || k == N_FUNCTIONDECLARATION || k == N_INTERFACE {
+            return true
+        }
+        if k == N_CHAIN && j > n.first { j -= 1; continue }
+        if k != N_MEMBER || j <= n.first+1 || t.nodes[j.to_u64()-1].kind() != N_NAME { return false }
+        j -= 2
+    }
+    false
+}
+
+// An internal namespace does not create an ECMAScript module. External
+// imports/re-exports are legal in a string-named ambient module instead.
+priv fn internal_items(mut p: Parser, id: u32, ambient: bool) {
+    let j = id
+    let first = p.out.nodes[j.to_u64()].first
+    while j > first && !p.out.stopped {
+        j -= 1
+        let n = p.out.nodes[j.to_u64()]
+        let k = n.kind()
+        let invalid = k == N_IMPORT || k == N_EXPORTALL || k == N_EXPORTDEFAULT || k == N_EXPORTEQUALS ||
+            (k == N_EXPORTLIST && (!ambient || item_kind(p.out,j,N_STRING) != NO_OWNER))
+        if k == N_IMPORTEQUALS || k == N_EXPORT {
+            let inner = if k == N_EXPORT { j-1 } else { j }
+            if inner > 0 && p.out.nodes[inner.to_u64()].kind() == N_IMPORTEQUALS &&
+                p.out.nodes[inner.to_u64()-1].kind() == N_EXTERNALMODULE { invalid = true }
+        }
+        if invalid { scoped_error(mut p,D_MODULE,n) }
+        j = n.first
+    }
+}
+
+// Enum initializers and namespace bodies cannot suspend their enclosing
+// function. Skip each nested boundary in one step. Nested namespaces and
+// enums have their own visit, keeping the total linear even when nested.
+priv fn no_suspend(mut p: Parser, id: u32) {
+    let first = p.out.nodes[id.to_u64()].first
+    let i = id
+    while i > first && !p.out.stopped {
+        i -= 1
+        let n = p.out.nodes[i.to_u64()]
+        let k = n.kind()
+        if k == N_FUNCTION || k == N_FUNCTIONDECLARATION || k == N_METHOD || k == N_ARROW ||
+            k == N_NAMESPACE || k == N_ENUM { i = n.first }
+        else if k == N_AWAIT || k == N_YIELD ||
+            ((k == N_FOROF || k == N_VARIABLE) && n.has(F_ASYNC)) { scoped_error(mut p,D_CONTEXT,n) }
+    }
+}
+
+priv fn namespace_rules(mut p: Parser, id: u32, n: Node, parent: Node, outer: Node,
+    ambient: bool, mut ctx: TypeContext) {
+    let body = p.out.nodes[id.to_u64()-1]
+    let head = p.out.nodes[n.first.to_u64()]
+    let external = head.kind() == N_STRING
+    let local = if parent.kind() == N_EXPORT { outer.kind() } else { parent.kind() }
+    let erased = ambient || n.has(F_DECLARE)
+    if local != N_PROGRAM && local != N_MODULEBLOCK { scoped_error(mut p,D_DECLARATION,n) }
+    if external && local == N_MODULEBLOCK {
+        // One inner external augmentation can live directly within a
+        // script's top-level ambient module, without a second declare.
+        if parent.kind() != N_MODULEBLOCK || outer.kind() != N_NAMESPACE || !outer.has(F_DECLARE) ||
+            p.out.nodes[outer.first.to_u64()].kind() != N_STRING || external_file(p,mut ctx) {
+            scoped_error(mut p,D_DECLARATION,n)
+        }
+    }
+    if !erased && (n.op() == T_GLOBAL || external) { scoped_error(mut p,D_DECLARATION,n) }
+    if external && item_kind(p.out,id,N_ATTRIBUTES) != NO_OWNER &&
+        (external_file(p,mut ctx) || !pattern_module(head,p.src)) { scoped_error(mut p,D_MODULE,head) }
+    if body.kind() != N_MODULEBLOCK { return }
+    if erased { ambient_items(mut p,id-1) }
+    if !external && n.op() != T_GLOBAL { internal_items(mut p,id-1,erased) }
+    no_suspend(mut p,id-1)
+}

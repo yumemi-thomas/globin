@@ -1,0 +1,82 @@
+namespace globin
+
+// The C wrapper provides a correctly typed, synchronous visitor. All
+// pointers are borrowed just for that call. No parser state escapes.
+@repr(C) @derive(Copy)
+pub struct Request {
+    pub start: u64
+    pub end: u64
+    pub flags: u64
+}
+
+priv extern service Visitor {
+    @indirect priv fn visit(fp: u64, context: u64, index: u64, source: [u8],
+        nodes: [Node], comments: [Comment], errors: [Diagnostic],
+        statements: u32, stopped: u32, heap: u32) -> u32
+}
+
+priv fn valid_batch(data: [u8], req: [Request]) -> bool {
+    // Reject malformed requests as a unit, before any callback.
+    for item in req {
+        if item.start > item.end || item.end > data.len() || item.flags > 127 ||
+            abi_options(item.flags.to_u32()) is .None { return false }
+    }
+    true
+}
+
+@export("globin_visit_raw")
+pub fn c_visit(data: [u8], req: [Request], callback: u64, context: u64) -> u32 {
+    if callback == 0 { return INVALID }
+    if !valid_batch(data,req) { return INVALID }
+    let t = Tree {}
+    for i in 0..req.len() {
+        let item = req[i]
+        let source = data[item.start..item.end]
+        let opt = abi_options(item.flags.to_u32()) ?? Options {}
+        t = parse_bytes(source,opt,move t)
+        let stopped: u32 = if t.stopped { 1 } else { 0 }
+        let heap: u32 = if t.heap { 1 } else { 0 }
+        let cancelled = provide { std.Unsafe } {
+            provide { Visitor } {
+                Visitor.visit(callback,context,i,source,t.nodes.view_of(),t.comments.view_of(),
+                    t.diagnostics.view_of(),t.statements,stopped,heap)
+            }
+        }
+        if cancelled != 0 { return 4 }
+    }
+    DONE
+}
+
+priv extern service CookedVisitor {
+    @indirect priv fn visit(fp: u64, context: u64, index: u64, source: [u8],
+        nodes: [Node], comments: [Comment], errors: [Diagnostic],
+        statements: u32, stopped: u32, heap: u32,
+        changes: [ChangeSet], slots: [u64], cooked: [u8]) -> u32
+}
+
+// The optional sparse value index lives for one callback. Both it and the
+// tree reuse the high-water capacity from earlier files in this batch.
+@export("globin_visit_values_raw")
+pub fn c_visit_values(data: [u8], req: [Request], callback: u64, context: u64) -> u32 {
+    if callback == 0 || !valid_batch(data,req) { return INVALID }
+    let t = Tree {}
+    let v = Values {}
+    for i in 0..req.len() {
+        let item = req[i]
+        let source = data[item.start..item.end]
+        let opt = abi_options(item.flags.to_u32()) ?? Options {}
+        t = parse_bytes(source,opt,move t)
+        v = t.materialize(source,move v)
+        let stopped: u32 = if t.stopped { 1 } else { 0 }
+        let heap: u32 = if t.heap { 1 } else { 0 }
+        let cancelled = provide { std.Unsafe } {
+            provide { CookedVisitor } {
+                CookedVisitor.visit(callback,context,i,source,t.nodes.view_of(),t.comments.view_of(),
+                    t.diagnostics.view_of(),t.statements,stopped,heap,v.groups.view_of(),
+                    v.slots.view_of(),v.data.view_of())
+            }
+        }
+        if cancelled != 0 { return 4 }
+    }
+    DONE
+}

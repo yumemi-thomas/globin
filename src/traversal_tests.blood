@@ -1,0 +1,69 @@
+namespace globin
+
+test "reverse comment walk selects siblings, parents and same-line trailing runs" {
+    let src = "#!/js\n/*prefix*/const a = 1; // line\n/*attached*/foo(/*arg*/ b, c /*tail*/); /*one*/ /*two*/"
+    let t = parse(src,Options {attach:true})
+    assert t.ok() && t.comments.len() == 8
+    let kinds: Vec<u32> = [N_PROGRAM,N_VARIABLE,N_VARIABLE,N_EXPRESSIONSTATEMENT,N_IDENTIFIER,N_IDENTIFIER,N_EXPRESSIONSTATEMENT,N_EXPRESSIONSTATEMENT]
+    for j in 0..t.comments.len() {
+        let id = t.comments[j].owner
+        assert id <= t.root() && t.nodes[id.to_u64()].kind() == kinds[j]
+    }
+    let end = parse("f(a);\n// final",Options {attach:true})
+    assert end.comments[0].owner == end.root()
+    let run = parse("a; /*a*/\n/*b*/ b;",Options {attach:true})
+    assert run.comments[0].owner != run.comments[1].owner
+}
+
+test "preorder cursor and materialized permutation on broad and deep trees" {
+    let s = "f([{a:1,b:2},x,y], ...z); class C{ x=1;y(){} }"
+    let t = parse(s, Options {})
+    let idx = t.preorder_index()
+    let walk = t.preorder()
+    let seen = Vec.filled<u8>(idx.len(),0)
+    let prev: u32 = 0
+    for id in idx {
+        assert (walk.next(t) ?? NO_OWNER) == id
+        assert seen[id.to_u64()] == 0
+        seen[id.to_u64()] = 1
+        let n = t.nodes[id.to_u64()]
+        assert n.start >= prev
+        prev = n.start
+    }
+    assert walk.next(t) is .None
+    let text = "!".repeat(10000)
+    text.push("x;")
+    let deep = parse(text, Options {})
+    assert deep.ok() && deep.heap
+    walk.reset(deep)
+    let order = deep.preorder_index()
+    for i in 0..order.len() {
+        assert order[i].to_u64() == order.len()-1-i
+        assert (walk.next(deep) ?? NO_OWNER) == order[i]
+    }
+}
+
+test "indexed eager values agree with direct decoding on both sides of a group boundary" {
+    let src = "let a = ["
+    src.push("1.125, 'x\\n', '\\uD800', 0xf_f, 0xF_Fn, id, ".repeat(70))
+    src.push("];")
+    let t = parse(src,Options {})
+    assert t.ok()
+    let v = t.materialize(src,Values {})
+    assert v.len() == 350
+    let buf = std.bytes.Bytes.new()
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        let n = t.nodes[i]
+        if n.kind() == N_NUMBER {
+            assert (v.number(t,id) ?? 0.0) == (n.number(src) ?? -1.0)
+        } else if text_kind(n.kind()) {
+            assert n.decode_into(src,mut buf)
+            if v.text(t,src,id) is .Some(s) { assert s.eq(buf.view_of()) }
+            else { assert false }
+        }
+    }
+    let next = parse("'text'",Options {})
+    v = next.materialize("'text'",move v)
+    assert v.len() == 0 && v.number(next,0) is .None
+}

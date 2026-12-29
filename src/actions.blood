@@ -1,0 +1,21 @@
+namespace globin
+
+// One bit per production in each of three 21-bit lanes. The low bit
+// corresponds to the LAST production of its group in source postorder.
+// CHECK_ACTION is derived from match arms by scripts/generate.py.
+@overflow(wrap)
+priv fn actions(t: Tree) -> Vec<u64> {
+    let count = t.root().to_u64()
+    let result = Vec.with_capacity<u64>((count+20)/21)
+    let base: u64 = 0
+    while base < count {
+        let top = if base+21 < count { base+21 } else { count }
+        let bits: u64 = 0
+        for i in base..top {
+            bits = (bits << 1) | CHECK_ACTION[t.nodes[i].kind().to_u64()]
+        }
+        result.push(bits)
+        base = top
+    }
+    result
+}

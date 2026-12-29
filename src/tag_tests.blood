@@ -1,0 +1,54 @@
+namespace globin
+
+test "JSX raw closes preserve qualified, Unicode and malformed names" {
+    for lang in [Language.Jsx,.Tsx] {
+        let opts = Options {language:lang,attach:true,check:true}
+        for src in ["<A b={c}>text</A>","<App.Box data-x='y'></App . Box>",
+            "<Button /*x*/ . Item enabled={x} />", "<a : b></a /*y*/ : b>",
+            "<λ-foo>{x}</λ-foo>", "<𐐀>©</𐐀>","<><Q/></>"] {
+            let ordinary = parse(src,opts)
+            let heap = heap_parse(src,opts,Tree {})
+            assert ordinary.ok() && heap.ok()
+            assert ordinary.nodes.view_of().eq(heap.nodes.view_of())
+            assert ordinary.comments.view_of().eq(heap.comments.view_of())
+        }
+        for src in ["<A></a>", "<A></>", "<.></>", "<A.B></AB>", "<é></e>", "<A></A/>"] {
+            let t = parse(src,opts)
+            assert !t.ok() && !t.stopped
+        }
+        let input = "<A v>λ</A>"
+        let t = parse(input,opts)
+        let found: u32 = 0
+        for n in t.nodes {
+            if n.kind() == N_JSXNAME && n.raw(input).eq("A") {
+                if found == 0 { assert n.start == 1 && n.end == 2 }
+                else { assert n.start == 9 && n.end == 10 }
+                found += 1
+            } else if n.kind() == N_JSXCLOSE {
+                assert n.start == 7 && n.end == 11 && n.raw(input).eq("</A>")
+            }
+        }
+        assert found == 2
+    }
+}
+
+test "TSX tag lookahead preserves disambiguating generic arrow syntax" {
+    let opts = Options {language:.Tsx,check:true,attach:true}
+    for src in ["<T,>(x:T)=>x", "<T extends X>(x:T)=>x", "<T = X>(x:T)=>x",
+        "<const T,>(x:T)=>x", "<out,>(x:out)=>x", "async <T,>(x:T)=>x",
+        "<T /* a */ extends U>(x:T)=>x", "<T,>(x:T) => <span>{x}</span>"] {
+        let normal = parse(src,opts)
+        let heap = heap_parse(src,opts,Tree {})
+        assert normal.ok() && heap.ok()
+        assert normal.nodes.view_of().eq(heap.nodes.view_of())
+        assert normal.nodes[normal.nodes.len()-3].kind() == N_ARROW
+    }
+    for src in ["<T>(x:T)=>x", "<T /**/ >(x)=>x", "<A x={}></A>"] {
+        assert !parse(src,opts).ok()
+    }
+    for src in ["<T extends={x} />","<T enum={x}></T>","<T x='a'/>",
+        "<input disabled />","<out name='x' />","<const x />","<T<X> left={x} />"] {
+        let t = parse(src,opts)
+        assert t.ok() && t.nodes[t.nodes.len()-3].kind() == N_JSXELEMENT
+    }
+}

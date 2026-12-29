@@ -1,0 +1,33 @@
+namespace globin
+
+// A bare decorator is a name with dot selections and one optional
+// argument list. The parenthesized escape accepts arbitrary expressions.
+// Work down the left spine only. Cuts through a call skip entire argument
+// subtrees in a single hop per argument. No recursive walk is needed.
+priv fn decorator_shape(t: Tree, at: u32, ts: bool) -> bool {
+    let j = at
+    if t.nodes[j.to_u64()].kind() == N_PARENTHESES { return true }
+    // These outer TS suffixes disappear during erasure. They cannot
+    // turn a call *inside* a member chain into a final call.
+    if ts {
+        while true {
+            let k = t.nodes[j.to_u64()].kind()
+            if k != N_NONNULL && k != N_INSTANTIATION { break }
+            j = first_item(t,j)
+            if j == NO_OWNER { return false }
+        }
+    }
+    if t.nodes[j.to_u64()].kind() == N_CALL {
+        j = first_item(t,j)
+        if j == NO_OWNER { return false }
+    }
+    while true {
+        let n = t.nodes[j.to_u64()]
+        let k = n.kind()
+        if k == N_IDENTIFIER { return true }
+        if k != N_MEMBER && !(ts && k == N_NONNULL) { return false }
+        if n.has(F_COMPUTED | F_OPTIONAL) || n.first == j { return false }
+        j = first_item(t,j)
+    }
+    false
+}

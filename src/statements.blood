@@ -1,0 +1,453 @@
+namespace globin
+
+priv fn directive(mut p: Parser, m: u64) -> bool {
+    if next_id(p) != m+2 || p.out.nodes[m].kind() != N_STRING || last(p).kind() != N_EXPRESSIONSTATEMENT { return false }
+    let text = p.out.nodes[m].raw(p.src)
+    if !flag(p,STRICT) && (text.eq("\"use strict\"") || text.eq("'use strict'")) {
+        p.ctx |= STRICT
+        let j = m
+        while j >= 2 && p.out.nodes[j-1].kind() == N_DIRECTIVE {
+            let prev = p.out.nodes[j-2]
+            if prev.has(F_LEGACY) { problem(mut p,D_STRICT,prev.start.to_u64(),prev.end.to_u64(),0) }
+            j -= 2
+        }
+    }
+    set_tag(mut p,m+1,N_DIRECTIVE)
+    true
+}
+
+priv fn body(mut p: Parser, program: bool, prologue: bool, module_body: bool) -> u32 {
+    let directives = prologue
+    let count: u32 = 0
+    while p.k != T_EOF && (program || p.k != '}') {
+        let a = p.at.to_u64()
+        let m = next_id(p)
+        let debt_at = p.debt
+        let anchor = if p.capture { observe(p,count == 0) } else { 0u64 }
+        statement(mut p,module_body,true)
+        if p.capture { remember(mut p,anchor,debt_at,m,program,module_body,directives,count == 0) }
+        if directives { directives = directive(mut p,m) }
+        count += 1
+        progress(mut p,a)
+    }
+    count
+}
+priv fn block(mut p: Parser, function_body: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    if !eat(mut p,'{') { expected(mut p,'{'); return }
+    body(mut p,false,function_body,false)
+    need(mut p,'}')
+    close(mut p,m,a,N_BLOCK)
+}
+priv fn condition(mut p: Parser) {
+    need(mut p,'(')
+    delimited_expr(mut p,SEQ)
+    need(mut p,')')
+}
+priv fn body_goal(mut p: Parser, first: u64, annex: bool) {
+    let i = next_id(p)
+    if i <= first { return }
+    i -= 1
+    let n = p.out.nodes[i]
+    if n.kind() == N_FUNCTIONDECLARATION && annex {
+        set_tag(mut p,i,n.tag | F_ANNEX)
+        return
+    }
+    if n.kind() != N_LABELLED { return }
+    while i > first && p.out.nodes[i].kind() == N_LABELLED { i -= 1 }
+    if p.out.nodes[i].kind() == N_FUNCTIONDECLARATION { scoped_error(mut p,D_DECLARATION,n) }
+}
+priv fn branch_body(mut p: Parser) {
+    let first = next_id(p)
+    statement(mut p,false,false)
+    body_goal(mut p,first,true)
+}
+priv fn loop_body(mut p: Parser) {
+    let ctx = p.ctx
+    p.ctx |= IN_LOOP
+    if p.k == T_FUNCTION { error_at(mut p,D_DECLARATION) }
+    let first = next_id(p)
+    statement(mut p,false,false)
+    body_goal(mut p,first,false)
+    p.ctx = ctx
+}
+
+@inline(always)
+priv fn variable_start(mut p: Parser) -> bool {
+    let k = p.k
+    if k == T_CONST || k == T_VAR { return true }
+    if k == T_USING || k == T_LET {
+        if p.token_flags != 0 { return false }
+        let lead = next_lead(p)
+        // A hard keyword can only begin with an ASCII lower-case
+        // letter or an escape. All other starts keep the full probe.
+        if (lead >= 'A' && lead <= 'Z') || lead == '$' || lead == '_' { return true }
+        if k == T_LET && (lead == '[' || lead == '{') { return true }
+        let next = ahead(mut p,k == T_USING)
+        return identifier(next) || (k == T_LET && (next == '[' || next == '{'))
+    }
+    false
+}
+priv fn await_using(mut p: Parser) -> bool {
+    if p.k != T_AWAIT { return false }
+    let lead = next_lead(p)
+    if name_start(lead) && lead != 'u' { return false }
+    let m = mark(p)
+    p.trial += 1
+    bump(mut p)
+    let yes = !p.lf && p.k == T_USING && variable_start(mut p)
+    p.trial -= 1
+    rewind(mut p,m)
+    yes
+}
+priv fn variables(mut p: Parser, first: u64, a: u64, flags: u32, in_for: bool) {
+    let f = flags
+    if p.k == T_AWAIT {
+        if !flag(p,ALLOW_AWAIT) || p.token_flags != 0 { error_at(mut p,D_CONTEXT) }
+        f |= F_ASYNC
+        bump(mut p)
+    }
+    let k = p.k
+    if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+    bump(mut p)
+    // Both forms consume const. Only its actual successor decides
+    // whether we have an enum. A for initializer never declares one.
+    if p.k == T_ENUM && p.ts && k == T_CONST && !in_for {
+        ts_enum(mut p,first,a,f | F_PREFIX)
+        return
+    }
+    let count: u32 = 0
+    while true {
+        let at = p.at.to_u64()
+        let m = next_id(p)
+        let pattern = p.k == '{' || p.k == '['
+        if k == T_USING && pattern { error_at(mut p,D_DECLARATION) }
+        if (p.k == T_ARGUMENTS || p.k == T_EVAL) && flag(p,AMBIENT) && flag(p,STRICT) {
+            error_at(mut p,D_STRICT)
+        }
+        binding(mut p,k != T_VAR)
+        let item: u32 = 0
+        if p.ts {
+            if !p.lf && eat(mut p,'!') { item |= F_DEFINITE; if pattern { error_at(mut p,D_PATTERN) } }
+            if p.k == ':' { annotation(mut p,false) }
+        }
+        if eat(mut p,'=') {
+            item |= F_INITIALIZER
+            expr(mut p,ASSIGN)
+            if in_for && (p.k == T_OF || (p.k == T_IN && (pattern || k != T_VAR || flag(p,STRICT)))) {
+                error_at(mut p,D_DECLARATION)
+            }
+        } else if (pattern || k == T_CONST || k == T_USING) && !flag(p,AMBIENT) &&
+            !(in_for && (p.k == T_IN || p.k == T_OF)) {
+            error_at(mut p,D_DECLARATION)
+        }
+        close(mut p,m,at,N_VARIABLEITEM | item)
+        count += 1
+        if !eat(mut p,',') { break }
+    }
+    if !in_for { semicolon(mut p) }
+    else if (count != 1 && (p.k == T_IN || p.k == T_OF)) || (k == T_USING && p.k == T_IN) {
+        error_at(mut p,D_DECLARATION)
+    }
+    close(mut p,first,a,N_VARIABLE | typed(k) | f)
+}
+
+priv fn for_loop(mut p: Parser) -> u32 {
+    bump(mut p)
+    let kind = N_FOR
+    let flags: u32 = 0
+    if p.k == T_AWAIT {
+        if !flag(p,ALLOW_AWAIT) { error_at(mut p,D_CONTEXT) }
+        flags = F_ASYNC
+        need(mut p,T_AWAIT)
+    }
+    need(mut p,'(')
+    let ctx = p.ctx
+    p.ctx |= NO_IN
+    let init = p.k != ';'
+    let let_head = p.k == T_LET && p.token_flags == 0
+    let async_head = p.k == T_ASYNC && flags == 0 && ahead(mut p,false) == T_OF
+    let vars = for_variable(mut p) || await_using(mut p)
+    if vars { variables(mut p,next_id(p),p.at.to_u64(),0,true) }
+    else if init { expr(mut p,SEQ) }
+    else { leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_OMITTED) }
+    p.ctx = ctx
+    if init && (p.k == T_IN || p.k == T_OF) {
+        if !vars { check_target(mut p,true) }
+        let of = p.k == T_OF
+        if of && !vars && (let_head || async_head) { error_at(mut p,D_DECLARATION) }
+        if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+        kind = if of { N_FOROF } else { N_FORIN }
+        bump(mut p)
+        expr(mut p,if of { ASSIGN } else { SEQ })
+    } else {
+        need(mut p,';')
+        if p.k != ';' { expr(mut p,SEQ) } else { leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_OMITTED) }
+        need(mut p,';')
+        if p.k != ')' { expr(mut p,SEQ) } else { leaf(mut p,p.at.to_u64(),p.at.to_u64(),N_OMITTED) }
+    }
+    if flags != 0 && kind != N_FOROF { error_at(mut p,D_CONTEXT) }
+    need(mut p,')')
+    loop_body(mut p)
+    kind | flags
+}
+
+priv fn switch_stmt(mut p: Parser) {
+    bump(mut p)
+    condition(mut p)
+    need(mut p,'{')
+    let old = p.ctx
+    p.ctx |= IN_SWITCH
+    let fallback = false
+    while p.k != T_EOF && p.k != '}' {
+        let a = p.at.to_u64()
+        let m = next_id(p)
+        let k = p.k
+        if eat(mut p,T_CASE) { expr(mut p,SEQ) }
+        else if eat(mut p,T_DEFAULT) {
+            if fallback { error_at(mut p,D_DUPLICATE) }
+            fallback = true
+        } else { bad(mut p,D_UNEXPECTED); continue }
+        need(mut p,':')
+        while p.k != T_CASE && p.k != T_DEFAULT && p.k != '}' && p.k != T_EOF {
+            let before = p.at.to_u64()
+            if (p.k == T_USING && variable_start(mut p)) || await_using(mut p) { error_at(mut p,D_DECLARATION) }
+            statement(mut p,false,true)
+            progress(mut p,before)
+        }
+        close(mut p,m,a,N_CASE | typed(k))
+    }
+    p.ctx = old
+    need(mut p,'}')
+}
+priv fn try_stmt(mut p: Parser) {
+    bump(mut p)
+    block(mut p,false)
+    let caught = p.k == T_CATCH
+    if caught {
+        let m = next_id(p)
+        let a = p.at.to_u64()
+        need(mut p,T_CATCH)
+        if eat(mut p,'(') {
+            binding(mut p,false)
+            if p.ts && p.k == ':' { annotation(mut p,false) }
+            need(mut p,')')
+        }
+        block(mut p,false)
+        close(mut p,m,a,N_CATCH)
+    }
+    if p.k == T_FINALLY {
+        let m = next_id(p)
+        let a = p.at.to_u64()
+        need(mut p,T_FINALLY)
+        block(mut p,false)
+        close(mut p,m,a,N_FINALLY)
+    } else if !caught { expected(mut p,T_FINALLY) }
+}
+
+priv fn label_id(p: Parser, name: Node) -> u64 {
+    let escaped = name.has(F_ESCAPED)
+    if p.out.heap {
+        let index = if escaped { p.label_heads.lookup_str(name.text(p.src) ?? "") ?? NO_OWNER }
+            else { p.label_heads.lookup_bytes(name.raw(p.src)) ?? NO_OWNER }
+        if index != NO_OWNER && index.to_u64() >= p.label_base { return index.to_u64() }
+        return p.labels.len()
+    }
+    for i in p.label_base..p.labels.len() {
+        let there = p.labels[i]
+        if there.raw(p.src).eq(name.raw(p.src)) { return i }
+        if escaped || there.has(F_ESCAPED) {
+            if (there.text(p.src) ?? "") == (name.text(p.src) ?? "") { return i }
+        }
+    }
+    p.labels.len()
+}
+priv fn push_label(mut p: Parser, label: Node) {
+    let count = p.labels.len()
+    if label_id(p,label) != count {
+        let size = p.out.diagnostics.len()
+        if size > 0 && count > 0 && p.out.diagnostics[size-1].code == D_DUPLICATE &&
+            p.out.diagnostics[size-1].end >= p.labels[count-1].end &&
+            label.raw(p.src).eq(p.labels[count-1].raw(p.src)) {
+            // One continuous run of the same duplicate label is one diagnostic.
+            p.out.diagnostics[size-1].end = p.end
+        } else { error_at(mut p,D_DUPLICATE) }
+    }
+    if p.out.heap {
+        let key = label.text(p.src) ?? ""
+        p.label_prev.push(p.label_heads.lookup_str(key) ?? NO_OWNER)
+        p.label_heads.insert(move key,count.to_u32())
+    }
+    p.labels.push(label)
+}
+priv fn pop_label(mut p: Parser) {
+    let index = p.labels.len()-1
+    if p.out.heap {
+        let key = p.labels[index].text(p.src) ?? ""
+        let previous = p.label_prev.pop() ?? NO_OWNER
+        p.label_heads.insert(move key,previous)
+    }
+    p.labels.truncate(index)
+}
+priv fn check_iteration_label(mut p: Parser, first: u64) {
+    let label = p.labels[p.labels.len()-1]
+    if !label.has(F_TARGET) { return }
+    let i = next_id(p)-1
+    while i > first && p.out.nodes[i].kind() == N_LABELLED { i -= 1 }
+    let k = p.out.nodes[i].kind()
+    if k != N_WHILE && k != N_DOWHILE && k != N_FOR && k != N_FOROF && k != N_FORIN {
+        scoped_error(mut p,D_JUMP,label)
+    }
+}
+priv fn jump(mut p: Parser, k: u32) {
+    let a = p.at.to_u64()
+    bump(mut p)
+    if !p.lf && identifier(p.k) {
+        if p.k == T_ARGUMENTS { token(mut p,N_LABEL) } else { id(mut p,N_LABEL) }
+        let id = label_id(p,last(p))
+        if id == p.labels.len() { problem(mut p,D_JUMP,a,p.prev.to_u64(),0) }
+        else if k == T_CONTINUE { p.labels[id].tag |= F_TARGET }
+    } else if !flag(p,IN_LOOP) && (k == T_CONTINUE || !flag(p,IN_SWITCH)) {
+        problem(mut p,D_JUMP,a,p.prev.to_u64(),0)
+    }
+    semicolon(mut p)
+}
+priv fn labelled_or_expr(mut p: Parser, first: u64, a: u64) {
+    if p.k == T_ARGUMENTS && flag(p,NO_ARGUMENTS) && ahead(mut p,false) == ':' {
+        token(mut p,N_IDENTIFIER)
+    } else { expr(mut p,SEQ) }
+    if p.k == ':' && next_id(p) == first+1 && last(p).kind() == N_IDENTIFIER {
+        let label = last(p)
+        set_tag(mut p,first,(label.tag & ~255) | N_LABEL)
+        push_label(mut p,label)
+        bump(mut p)
+        statement(mut p,false,false)
+        check_iteration_label(mut p,first)
+        pop_label(mut p)
+        close(mut p,first,a,N_LABELLED)
+    } else {
+        semicolon(mut p)
+        close(mut p,first,a,N_EXPRESSIONSTATEMENT)
+    }
+}
+
+priv fn statement(mut p: Parser, top: bool, list: bool) {
+    refresh_statement_mask(mut p)
+    if !enter(mut p) { return }
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let k = p.k
+    if list && p.out.diagnostics.len() >= 6 && skip_cascade(mut p) { leave(mut p); return }
+    if !list && k == T_CONST && damaged_head(p) {
+        leaf(mut p,a,a,N_ERROR)
+        leave(mut p)
+        return
+    }
+    let tag: u32 = 0
+    if k >= T_KEYWORD && k < T_SOFT && p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+    match k {
+        ';' => { bump(mut p); tag = N_EMPTYSTATEMENT }
+        '{' => block(mut p,false)
+        T_IF => {
+            bump(mut p)
+            condition(mut p)
+            branch_body(mut p)
+            if eat(mut p,T_ELSE) { branch_body(mut p) }
+            tag = N_IF
+        }
+        T_SWITCH => { switch_stmt(mut p); tag = N_SWITCH }
+        T_WHILE => { bump(mut p); condition(mut p); loop_body(mut p); tag = N_WHILE }
+        T_DO => {
+            bump(mut p)
+            loop_body(mut p)
+            need(mut p,T_WHILE)
+            condition(mut p)
+            if p.k == ';' { bump(mut p) }
+            tag = N_DOWHILE
+        }
+        T_FOR => { tag = for_loop(mut p) }
+        T_TRY => { try_stmt(mut p); tag = N_TRY }
+        T_WITH => {
+            if flag(p,STRICT) { error_at(mut p,D_STRICT) }
+            bump(mut p)
+            condition(mut p)
+            if p.k == T_FUNCTION { error_at(mut p,D_DECLARATION) }
+            let first = next_id(p)
+            statement(mut p,false,false)
+            body_goal(mut p,first,false)
+            tag = N_WITH
+        }
+        T_RETURN => {
+            if !flag(p,ALLOW_RETURN) { error_at(mut p,D_CONTEXT) }
+            bump(mut p)
+            if !p.lf && p.k != ';' && p.k != '}' && p.k != T_EOF { expr(mut p,SEQ) }
+            semicolon(mut p)
+            tag = N_RETURN
+        }
+        T_THROW => {
+            bump(mut p)
+            if p.lf { error_at(mut p,D_CONTEXT) }
+            expr(mut p,SEQ)
+            semicolon(mut p)
+            tag = N_THROW
+        }
+        T_BREAK | T_CONTINUE => {
+            jump(mut p,k)
+            tag = if k == T_BREAK { N_BREAK } else { N_CONTINUE }
+        }
+        T_DEBUGGER => { bump(mut p); semicolon(mut p); tag = N_DEBUGGER }
+        T_EXPORT => {
+            if !top || (!p.module && !p.ts) { error_at(mut p,D_MODULE) }
+            export_stmt(mut p,m,a)
+        }
+        T_IMPORT => {
+            let c = next_lead(p)
+            let next = if name_start(c) || c == '{' || c == '*' { T_ID } else { ahead(mut p,false) }
+            if next == '.' || next == '(' { labelled_or_expr(mut p,m,a) }
+            else {
+                if !top || (!p.module && !p.ts) { error_at(mut p,D_MODULE) }
+                import_stmt(mut p,m,a,0)
+            }
+        }
+        _ => {
+            if !list && k == T_LET && ahead(mut p,false) != '[' {
+                labelled_or_expr(mut p,m,a)
+            } else if declaration_start(mut p) {
+                if top && p.options.goal == .Script && k == T_USING { error_at(mut p,D_DECLARATION) }
+                if !list && k != T_VAR && !(p.ts && k == T_CONST && ahead(mut p,false) == T_ENUM) && !(k == T_FUNCTION && !flag(p,STRICT) && ahead(mut p,false) != '*') { error_at(mut p,D_DECLARATION) }
+                declaration(mut p,m,a,0,false,top)
+            } else { labelled_or_expr(mut p,m,a) }
+        }
+    }
+    if tag != 0 { close(mut p,m,a,tag) }
+    leave(mut p)
+}
+
+// If several distinct syntax errors have accumulated on a single line
+// within one statement, preserve the rest of that fragment as one error.
+// Do not cross a semicolon, a closing block, or a line boundary.
+@cold @overflow(wrap)
+priv fn skip_cascade(mut p: Parser) -> bool {
+    if p.trial != 0 || p.lf || p.k == '}' || p.k == ';' || statement_boundary(p.k) ||
+        p.k == T_IMPORT || p.k == T_CLASS || p.k == T_FUNCTION || p.k == T_LET { return false }
+    let n = p.out.diagnostics.len()
+    let a = p.at.to_u64()
+    let from = p.out.diagnostics[n-6].start.to_u64()
+    if from >= a || a-from > 1024 { return false }
+    for i in from..a {
+        let c = p.src[i]
+        if c == ';' || c == '}' || c == '\n' || c == '\r' || c == 226 { return false }
+    }
+    let i = a
+    while i < p.src.len() {
+        let c = p.src[i]
+        if c == '\n' || c == '\r' || c == ';' || c == '}' || (c == 226 && line_unicode(p.src,i)) { break }
+        i += 1
+    }
+    if i <= p.end.to_u64() { return false }
+    leaf(mut p,a,i,N_ERROR)
+    p.end = i.to_u32()
+    bump(mut p)
+    true
+}

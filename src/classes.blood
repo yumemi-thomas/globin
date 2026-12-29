@@ -1,0 +1,166 @@
+namespace globin
+
+@inline(always)
+priv fn modifier_token(k: u32) -> bool {
+    k == T_ABSTRACT || k == T_PRIVATE || k == T_READONLY || k == T_PROTECTED ||
+    k == T_PUBLIC || k == T_OVERRIDE || k == T_DECLARE
+}
+priv fn decorators(mut p: Parser) {
+    while p.k == '@' {
+        let a = p.at.to_u64()
+        let m = next_id(p)
+        bump(mut p)
+        let old = p.ctx
+        p.ctx |= IN_DECORATOR
+        expr(mut p,LHS)
+        p.ctx = old
+        if !p.ts && next_id(p) > m && !decorator_shape(p.out,p.out.root(),false) {
+            problem(mut p,D_DECLARATION,a,p.prev.to_u64(),0)
+        }
+        close(mut p,m,a,N_DECORATOR)
+    }
+}
+
+priv fn class_item(mut p: Parser, derived: bool, prior_ctor: bool) -> bool {
+    let has_ctor = prior_ctor
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let decorated = p.k == '@'
+    if decorated { decorators(mut p) }
+    let f: u32 = 0
+    while true {
+        let k = p.k
+        if p.token_flags == 0 && ((p.ts && modifier_token(k)) ||
+            (k == T_STATIC && (f & F_STATIC) == 0) || k == T_ACCESSOR) {
+            let next = ahead(mut p,k != T_STATIC)
+            if k == T_STATIC && next == '{' {
+                if next_id(p) > m { error_at(mut p,D_DECLARATION) }
+                bump(mut p)
+                let ctx = p.ctx
+                p.ctx = STRICT | IN_CLASS | IN_METHOD | ALLOW_NEW_TARGET | NO_ARGUMENTS | STATIC_INIT
+                let base = p.label_base
+                p.label_base = p.labels.len()
+                block(mut p,false)
+                p.label_base = base
+                p.ctx = ctx
+                close(mut p,m,a,N_STATICBLOCK)
+                return has_ctor
+            }
+            if !key_start(next) && next != '*' { break }
+            if (f & F_SELF) != 0 && !p.ts { error_at(mut p,D_MODIFIER) }
+            if k == T_STATIC { f |= F_STATIC }
+            if k == T_ACCESSOR { f |= F_SELF }
+            if k == T_READONLY { f |= F_READONLY }
+            if k == T_DECLARE { f |= F_DECLARE }
+            if k == T_ABSTRACT { f |= F_ABSTRACT }
+            token(mut p,N_QUALIFIER | typed(k))
+        } else { break }
+    }
+    f |= async_modifier(mut p)
+    if (f & F_ASYNC) == 0 { f |= accessor(mut p) }
+    if eat(mut p,'*') { f |= F_GENERATOR }
+    if p.ts && p.k == '[' && index_signature_start(mut p) {
+        // An index signature may be static or readonly. A get/set
+        // or generator prefix has already committed to a method.
+        if (f & (0xff00 | F_GENERATOR)) != 0 { error_at(mut p,D_MODIFIER) }
+        index_signature(mut p)
+        semicolon(mut p)
+        close(mut p,m,a,N_INDEXSIGNATURE | f)
+        return has_ctor
+    }
+    let key_index = next_id(p)
+    f |= key(mut p,true)
+    let ctor = false
+    let is_static = (f & F_STATIC) != 0
+    if (f & F_COMPUTED) == 0 && next_id(p) > key_index {
+        let name = last(p)
+        let private_name = name.kind() == N_PRIVATENAME
+        ctor = spelling(name,p.src,"constructor")
+        // TS treats an unquoted constructor method as a keyword.
+        // JS allows an escaped IdentifierName to name a constructor.
+        if ctor && p.ts && name.kind() == N_NAME && name.has(F_ESCAPED) &&
+            (f & 0xff00) == 0 && (p.k == '(' || p.k == '<') {
+            problem(mut p,D_IDENTIFIER,name.start.to_u64(),name.end.to_u64(),0)
+        }
+        // TypeScript recognizes a quoted constructor only immediately
+        // before a parameter list. A generic quoted method is an ordinary
+        // method, even when erasure leaves it named "constructor".
+        if p.ts && name.kind() == N_STRING && (p.k == '<' || p.k == '?') { ctor = false }
+        // An erased ambient declaration can describe an existing prototype.
+        // A quoted abstract/ambient accessor name is not a TS constructor.
+        if p.ts && name.kind() == N_STRING && (f & 0xff00) != 0 &&
+            (flag(p,AMBIENT) || (f & F_ABSTRACT) != 0) { ctor = false }
+        if (ctor && private_name) || (is_static && !private_name && !flag(p,AMBIENT) && spelling(name,p.src,"prototype")) {
+            problem(mut p,D_DECLARATION,name.start.to_u64(),name.end.to_u64(),0)
+        }
+    }
+    if p.ts {
+        if eat(mut p,'?') { f |= F_OPTIONAL }
+        if !p.lf && eat(mut p,'!') { f |= F_DEFINITE }
+    }
+    if p.k == '(' || (p.ts && p.k == '<') {
+        if (f & F_DEFINITE) != 0 || (!p.ts && (f & F_SELF) != 0) { error_at(mut p,D_MODIFIER) }
+        if ctor && !is_static {
+            if decorated && !p.ts { error_at(mut p,D_DECLARATION) }
+            f |= F_CTOR
+            if (f & (F_ASYNC | F_GENERATOR | 0xff00)) != 0 { error_at(mut p,D_DECLARATION) }
+            if has_ctor && !p.ts { error_at(mut p,D_DUPLICATE) }
+            has_ctor = true
+        }
+        method_tail(mut p,f,true,ctor && !is_static && derived)
+        close(mut p,m,a,N_METHOD | f)
+    } else {
+        if ctor { error_at(mut p,D_DECLARATION) }
+        if (f & (F_ASYNC | F_GENERATOR | 0xff00)) != 0 { expected(mut p,'(') }
+        if p.ts && p.k == ':' { annotation(mut p,false) }
+        if eat(mut p,'=') {
+            f |= F_INITIALIZER
+            let old = p.ctx
+            p.ctx = (old & (AMBIENT | STRICT | IN_CLASS | TS_CAPTURE)) | ALLOW_NEW_TARGET | IN_METHOD | NO_ARGUMENTS
+            expr(mut p,ASSIGN)
+            p.ctx = old
+        }
+        semicolon(mut p)
+        close(mut p,m,a,f | if (f & F_SELF) != 0 { N_ACCESSOR } else { N_FIELD })
+    }
+    has_ctor
+}
+
+priv fn class_expr(mut p: Parser, first: u64, start: u64, flags: u32, decl: bool, anonymous: bool) {
+    if p.k == '@' { decorators(mut p) }
+    need(mut p,T_CLASS)
+    let old = p.ctx
+    p.ctx |= STRICT
+    if (identifier(p.k) && !(p.ts && p.k == T_IMPLEMENTS)) || !anonymous { id(mut p,N_BINDING) }
+    if p.ts && p.k == '<' { type_params(mut p,flag(p,AMBIENT) || local_declaration(old)) }
+    let derived = p.k == T_EXTENDS
+    let has_ctor = false
+    if derived {
+        let begin = p.at.to_u64()
+        let m = next_id(p)
+        need(mut p,T_EXTENDS)
+        // A base must be a LeftHandSideExpression. Angle assertions
+        // and TSX elements need a containing pair of parentheses.
+        if p.ts && p.k == '<' { error_at(mut p,D_DECLARATION) }
+        // Ambient classes may refer to reserved ambient binding names.
+        if flag(p,AMBIENT) && (p.k == T_AWAIT || strict_reserved(p.k)) { p.k = T_ID }
+        expr(mut p,LHS)
+        close(mut p,m,begin,N_HERITAGE)
+    }
+    if p.ts && p.k == T_IMPLEMENTS { heritage(mut p,N_IMPLEMENTS) }
+    p.ctx |= IN_CLASS
+    let m = next_id(p)
+    let a = p.at.to_u64()
+    if eat(mut p,'{') {
+        while p.k != '}' && p.k != T_EOF {
+            let before = p.at.to_u64()
+            if declaration_after_gap(mut p) { break }
+            if !eat(mut p,';') { has_ctor = class_item(mut p,derived,has_ctor) }
+            progress(mut p,before)
+        }
+        need(mut p,'}')
+    } else { expected(mut p,'{') }
+    close(mut p,m,a,N_CLASSBODY)
+    p.ctx = old
+    close(mut p,first,start,flags | if decl { N_CLASSDECLARATION } else { N_CLASS })
+}

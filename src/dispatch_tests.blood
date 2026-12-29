@@ -1,0 +1,54 @@
+namespace globin
+
+test "accepted one-byte transitions match the ordinary scanner in both source goals" {
+    let n: u64 = 0
+    let data: [u8; 72] = [32;72]
+    data[0] = ';'
+    // Add a continuation to catch missed compound assignments, HTML trivia
+    // and exponent prefixes. All 65,536 pairs include high and NUL bytes.
+    for kind in 0..2 {
+        let opts = Options {goal:if kind == 0 { Goal.Script } else { Goal.Module }}
+        for left in 0..256 {
+            data[1] = left.to_u8()
+            for right in 0..256 {
+                data[2] = right.to_u8()
+                data[3] = if right == 45 { '>' } else { '=' }
+                let head = ONE_HEAD[left]
+                if (head & ONE_AFTER[right]) == 0 { continue }
+                for len in [3u64,4u64,9u64,64u64,65u64,72u64] {
+                    let p = new_parser(data[0..len],opts,Tree {})
+                    p.end = 1
+                    p.lf = true
+                    p.token_flags = F_ESCAPED
+                    bump(mut p)
+                    assert p.k == (head & 255) && p.at == 1 && p.end == 2 && p.prev == 1
+                    assert p.token_flags == 0 && !p.lf && p.out.ok() && p.out.comments.is_empty()
+                    p.scan_mode = 1
+                    p.end = 1
+                    p.lf = true
+                    p.token_flags = F_ESCAPED
+                    bump(mut p)
+                    assert p.k == (head & 255) && p.at == 1 && p.end == 2 && p.prev == 1
+                    assert p.token_flags == 0 && !p.lf && p.out.ok() && p.out.comments.is_empty()
+                }
+                n += 1
+            }
+        }
+    }
+    assert n == 21284
+}
+
+test "compact dispatch switches only on sufficiently dense samples and respects stop" {
+    let bytes: [u8; 1024] = [65;1024]
+    assert !compact_input(bytes[0..1023])
+    for j in 0..25 { bytes[128+j] = ' ' }
+    assert compact_input(bytes[0..1024])
+    bytes[153] = '\n'
+    assert !compact_input(bytes[0..1024])
+    bytes[153] = 'a'
+    let p = new_parser(bytes[0..1024],Options {},Tree {})
+    assert p.scan_mode == 1
+    stop(mut p)
+    bump(mut p)
+    assert p.scan_mode == 2 && p.k == T_EOF && p.end == 1024 && p.out.stopped
+}

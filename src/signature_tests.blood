@@ -1,0 +1,204 @@
+namespace globin
+
+test "accessor signatures and overloaded parameter syntax" {
+    let opts = Options {language:.Ts,check:true}
+    let good: Vec<str> = [
+        "class C { get f() {return 1} set f(v:number){} }",
+        "type T = {get f(): number; set f(v:number); m<T>(x:T):T}",
+        "declare class C {get f(): number; set f(v:number);}",
+        "abstract class C { abstract set g(v:number); }",
+        "class C { constructor(private readonly x: number=1){} }",
+        "type T = {new (x:number): Foo; (y?: string): string}",
+        "class C { \"constructor\"<T>(x: T): T {return x} }",
+        "function f({x=1}:any) {}",
+        "class C { m({x:[y=1]}:any){} }"
+    ]
+    let bad: Vec<str> = [
+        "interface I {get x(p: string): number}", "interface I {set x();}",
+        "class A {get f():number;}", "type T = {set f(...x:any[]);}",
+        "abstract class A {abstract set f(x?:string);}", "class A {set f(x=0){} }",
+        "type T = {get f<T>():T}", "type T={readonly get x(): number}",
+        "class A {constructor():number{}}", "class C {static constructor(){}}",
+        "class A {constructor(public x:number);}", "class C {constructor(public constructor:string){} }",
+        "class C {private #x:number}", "abstract class C {abstract #x: number}",
+        "abstract class C {private abstract f():any;}", "declare async function f():any;",
+        "declare class C { *x():any; }", "class C { @d m():void; }",
+        "type X = (x=0)=>number", "interface I { f({x:[y=1]}:any):void }",
+        "function f(x=0):void;", "class C { constructor(override public x:number){} }"
+    ]
+    for src in good { assert parse(src,opts).ok() }
+    for src in bad { assert !parse(src,opts).ok() }
+}
+
+test "ambient initializer forms and declaration-file boundaries" {
+    let opts = Options {language:.Dts,check:true}
+    let good: Vec<str> = [
+        "declare const v = true; declare const n = -1n; declare const t = \x60ok\x60;",
+        "declare enum E { A } declare const e = E.A;",
+        "declare namespace N { class C {readonly x = 42; static {} } }",
+        "export const s = 'string'; export class Y {} interface I {} type Z = I;",
+        "declare function f(...x:any[]):void;"
+    ]
+    let bad: Vec<str> = [
+        "const v=3;", "function f():void;", "namespace N {}", "declare let v=1;",
+        "declare const v: number = 1;", "declare const v=+2;", "declare const v=make();",
+        "declare class C {static { f() }}", "declare class C { v='x' }",
+        "declare class C {readonly x: number=42;}", "declare namespace N {declare var x;}",
+        "declare namespace N {using x;}","declare namespace N {await using x;}"
+    ]
+    for src in good { assert parse(src,opts).ok() }
+    for src in bad { assert !parse(src,opts).ok() }
+}
+
+test "namespace boundaries and type-only import attributes" {
+    let opts = Options { language:.Ts, check:true }
+    let good: Vec<str> = [
+        "declare module '*.css' with {type:'css'} {}",
+        "declare module 'outer' { module 'x' {interface T {}} }",
+        "declare module 'outer' {export default ns?.x}",
+        "namespace X { import M=N.M; export const v=M.x; }",
+        "declare namespace X { interface I {} export {I} }",
+        "namespace N {export async function f(){await foo()}}",
+        "import type {T} from 'x' with {'resolution-mode': 'require'};",
+        "export type * from 'x' with {'resolution-mode':'import'};",
+        "type X = import('x',{with:{'resolution-mode':'require'}}).Y;",
+        "const promise = import('x',{with:{'resolution-mode': obtain()}});"
+    ]
+    let bad: Vec<str> = [
+        "namespace X {import M from 'x'}", "namespace X { export import M=require('x') }",
+        "declare namespace X {export * from 'x'}", "namespace X {export = x}",
+        "namespace X {export default class C{}}", "namespace N {const x=await foo()}",
+        "function* f(){enum E{a=yield 2}}", "function f(){namespace N {}}",
+        "export {}; declare module '*.css' with {type:'css'} {}",
+        "declare module 'a' { module 'b' { module 'c' {} }}",
+        "export as namespace A;", "import {type T} from 'm' with {'resolution-mode':'require'};",
+        "type X = import('x',{with:{'resolution-mode':'esm'}});",
+        "type X = import('x',{with:{type: obtain()}});"
+    ]
+    for s in good { assert parse(s,opts).ok() }
+    for s in bad { assert !parse(s,opts).ok() }
+    let decl = Options {language:.Dts,check:true}
+    assert parse("export {}; export as namespace A;",decl).ok()
+    assert !parse("export as namespace A;",decl).ok()
+    assert !parse("export default 2+2;",decl).ok()
+}
+
+test "outer conditional bounds survive nested conditionals and variadic tuples" {
+    let opts = Options {language:.Ts,check:true}
+    let yes: Vec<str> = [
+        "type T<F> = F extends (infer R)[] ? R : never;",
+        "type X<T> = T extends (T extends string ? infer R : infer O) ? T : never;",
+        "type X<T> = T extends ((x:infer R)=>infer O) ? R : O;",
+        "type X<T> = T extends infer R extends string ? R : T extends infer V ? V : never;",
+        "type A=[{a?:number}?]",
+        "type R<A extends any[]> = [x?: number, ...A, ...A];",
+        "type R<T extends number[]> = [...T, ...string[], ...T, number];",
+        "type L = [x?:string, y?:number]; type Q = [A?, ...B[]];"
+    ]
+    let no: Vec<str> = [
+        "type X<T> = T extends infer R[] ? R : never;",
+        "type T= infer A;", "type T<A>= A extends string? infer X : A;",
+        "type T<A>= A extends (B extends infer X? X:never)? infer Y: never;",
+        "type Q=[x:A?]", "type Q=[x?: A?]", "type Q=[...string[], x?:number]",
+        "type Q=[...string[], ...x:number[]]", "type Q=[...x:string[], number?]"
+    ]
+    for s in yes { assert parse(s,opts).ok() }
+    for s in no { assert !parse(s,opts).ok() }
+}
+
+test "nested infer diagnostics are bounded independently of sibling errors" {
+    let opts = Options {language:.Ts,check:true}
+    let separate = parse("type X = [infer U, infer V]",opts)
+    assert separate.diagnostics.len() == 2
+    let bad = "type R="
+    bad.push("infer T extends ".repeat(8192))
+    bad.push("T;")
+    let invalid = parse(bad,opts)
+    assert invalid.heap && !invalid.stopped && invalid.diagnostics.len() == 1
+    let d = invalid.diagnostics[0]
+    assert d.code == D_TYPE && d.start == 7 && d.end.to_u64() == bad.len()-1
+    let good = "type R<X>=X extends "
+    for i in 0..8192 { good.push("infer T${i} extends ") }
+    good.push("unknown ? X : never;")
+    let valid = parse(good,opts)
+    assert valid.heap && valid.ok()
+}
+
+test "sparse ancestor cursor agrees with a dense parent walk" {
+    let text = "declare namespace A { export interface Q<T> { get x():X; a<U>(v: U): U; }"
+    text.push("export namespace B {export type Y = ")
+    text.push("Array<".repeat(250))
+    text.push("number")
+    text.push(">".repeat(250))
+    text.push("; } } export type X = 2;")
+    let t = parse(text,Options {language:.Ts,check:true})
+    assert t.ok()
+    for skip in 1..17 {
+        let trail = Ancestors {before:t.root()}
+        let i = t.root()
+        while i > 0 {
+            i -= 1
+            if i.to_u64() % skip != 0 { continue }
+            let a = t.root()
+            let b = a
+            locate_parents(t,i,mut trail,mut a,mut b)
+            let y = i+1
+            while y < t.root() && t.nodes[y.to_u64()].first > i { y += 1 }
+            assert a == y
+            if y < t.root() {
+                let x = y+1
+                while x < t.root() && t.nodes[x.to_u64()].first > y { x += 1 }
+                assert b == x
+            } else { assert b == y }
+        }
+    }
+}
+
+test "decorator expression boundaries and TypeScript erasure" {
+    let js = Options {check:true}
+    let ts = Options {language:.Ts,check:true}
+    let good: Vec<str> = [
+        "@d.e(1) class C {}", "@(d()()) class C{}", "let K = @d class{};",
+        "class X { @d [k](){} }", "export default @d class{}",
+        "class X { @d static accessor x; }", "class X { #d; f(o){ @o.#d class Y{} } }"
+    ]
+    let bad: Vec<str> = [
+        "@d()() class C{}", "@d?.x class C{}", "@this.x class C{}", "@(d).x class C{}",
+        "@(d)() class C{}", "@new D() class C{}", "class X { @d constructor(){} }",
+        "class X { accessor get x(){} }","class X { accessor f(){} }","class X { @d static {} }"
+    ]
+    for s in good { assert parse(s,js).ok() && parse(s,ts).ok() }
+    for s in bad { assert !parse(s,js).ok() && !parse(s,ts).ok() }
+    assert parse("@d<T>\nclass C {}",ts).ok()
+    assert parse("@d!.x!<T>()!! class C {}",ts).ok()
+    assert parse("class C {constructor(@d public x: T){}}",ts).ok()
+    assert !parse("@d()!.x class C {}",ts).ok()
+    assert !parse("@(d)! class C {}",ts).ok()
+    assert !parse("class C {@d [k:string]:number}",ts).ok()
+}
+
+test "long dot and post-call chains of decorators stay iterative" {
+    let ts = Options {language:.Ts,check:true}
+    let good = "@f"
+    good.push(".d".repeat(20000))
+    good.push("()")
+    good.push("!".repeat(20000))
+    good.push(" class C{}")
+    let a = parse(good,ts)
+    assert a.ok() && a.nodes.len() > 60000
+    let bad = "@f()"
+    bad.push(".d".repeat(20000))
+    bad.push(" class C{}")
+    let b = parse(bad,ts)
+    assert !b.stopped && b.diagnostics.len() == 1
+}
+
+test "UMD namespace exports require a declaration file even in an external module" {
+    let source = "export {}; export as namespace X;"
+    assert parse(source,Options {language:.Tsx,goal:.Module}).ok()
+    let checked = parse(source,Options {language:.Tsx,goal:.Module,check:true})
+    assert checked.diagnostics.len() == 1
+    let d = checked.diagnostics[0]
+    assert d.code == D_MODULE && d.start == 11 && d.end == 33
+    assert parse(source,Options {language:.Dts,goal:.Module,check:true}).ok()
+}

@@ -1,0 +1,371 @@
+namespace globin
+
+priv fn module_string(mut p: Parser) {
+    if p.k == T_STR { token(mut p,N_STRING) } else { expected(mut p,T_STR) }
+}
+priv fn module_name(mut p: Parser) {
+    if p.k == T_STR {
+        if p.token_flags != 0 {
+            let literal = Node { first: 0, start: p.at, end: p.end, tag: N_STRING | p.token_flags }
+            let temp = std.bytes.Bytes.new()
+            if !literal.decode_into(p.src,mut temp) || !temp.view_of().is_valid_utf8() { error_at(mut p,D_MODULE) }
+        }
+        token(mut p,N_STRING)
+    } else { id(mut p,N_NAME) }
+}
+
+priv fn attributes(mut p: Parser) {
+    if p.k != T_WITH && (p.k != T_ASSERT || p.lf) { return }
+    if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+    let m = next_id(p)
+    let a = p.at.to_u64()
+    let k = p.k
+    bump(mut p)
+    need(mut p,'{')
+    while p.k != T_EOF && p.k != '}' {
+        let j = next_id(p)
+        let b = p.at.to_u64()
+        module_name(mut p)
+        need(mut p,':')
+        module_string(mut p)
+        close(mut p,j,b,N_ATTRIBUTE)
+        if !eat(mut p,',') { break }
+        progress(mut p,b)
+    }
+    need(mut p,'}')
+    close(mut p,m,a,N_ATTRIBUTES | typed(k))
+}
+// TypeScript recognizes a cooked contextual word for import type and the
+// ambiguous { type as ... } production. Ordinary export type and as clauses
+// still require literal tokens.
+@inline(always)
+priv fn module_word(p: Parser, want: u32) -> bool {
+    p.k == want || (p.k == T_ID && p.token_flags != 0 && escaped_keyword(p.src[p.at.to_u64()..p.end.to_u64()]) == want)
+}
+priv fn type_only_name(mut p: Parser) -> bool {
+    if !p.ts || !module_word(p,T_TYPE) { return false }
+    let saved = mark(p)
+    p.trial += 1
+    bump(mut p)
+    let result = word(p.k) || p.k == T_STR
+    if module_word(p,T_AS) {
+        bump(mut p)
+        result = p.k == ',' || p.k == '}' ||
+            (module_word(p,T_AS) && (word(ahead(mut p,false)) || ahead(mut p,false) == T_STR))
+    }
+    p.trial -= 1
+    rewind(mut p,saved)
+    result
+}
+priv fn specifier_as(mut p: Parser, ambiguous: bool) -> bool {
+    if ambiguous && module_word(p,T_AS) { bump(mut p); return true }
+    eat(mut p,T_AS)
+}
+priv fn specifiers(mut p: Parser, importing: bool, erased: bool) {
+    let needs_source = 0xffffffffu64
+    need(mut p,'{')
+    while p.k != T_EOF && p.k != '}' {
+        let a = p.at.to_u64()
+        let j = next_id(p)
+        let f: u32 = 0
+        if type_only_name(mut p) { f |= F_TYPEONLY; bump(mut p) }
+        let k = p.k
+        let entry = next_id(p)
+        // A local export refers to a binding. A re-export can instead use
+        // arbitrary IdentifierNames, including reserved words and strings.
+        if !importing && needs_source == 0xffffffff &&
+            (!identifier(k) || (p.module && k == T_AWAIT) || (flag(p,STRICT) && strict_reserved(k))) {
+            needs_source = entry
+        }
+        let ambiguous = p.ts && f == 0 && module_word(p,T_TYPE)
+        module_name(mut p)
+        if specifier_as(mut p,ambiguous) {
+            if importing {
+                if erased || (f & F_TYPEONLY) != 0 { type_binding(mut p) } else { id(mut p,N_BINDING) }
+            } else { module_name(mut p) }
+        } else {
+            if importing {
+                if !identifier(k) { expected(mut p,T_AS) }
+                else if entry < next_id(p) {
+                    check_name(mut p,k,!erased && (f & F_TYPEONLY) == 0,a,p.prev.to_u64())
+                    set_tag(mut p,entry,N_BINDING | (p.out.nodes[entry].tag & F_ESCAPED))
+                }
+            }
+            f |= F_SHORTHAND
+        }
+        close(mut p,j,a,f | if importing { N_IMPORTSPECIFIER } else { N_EXPORTSPECIFIER })
+        if !eat(mut p,',') { break }
+        progress(mut p,a)
+    }
+    need(mut p,'}')
+    if needs_source < next_id(p) && p.k != T_FROM {
+        let local = p.out.nodes[needs_source]
+        problem(mut p,D_MODULE,local.start.to_u64(),local.end.to_u64(),0)
+    }
+}
+
+priv fn import_stmt(mut p: Parser, m: u64, a: u64, flags: u32) {
+    let f = flags
+    need(mut p,T_IMPORT)
+    if p.k == T_DEFER || p.k == T_SOURCE {
+        let next = ahead(mut p,false)
+        if (p.k == T_DEFER && next == '*') || (p.k == T_SOURCE && identifier(next) && (next != T_FROM || from_is_binding(mut p))) {
+            if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+            token(mut p,N_QUALIFIER | typed(p.k))
+        }
+    }
+    if p.ts && next_id(p) == m && module_word(p,T_TYPE) {
+        let next = ahead(mut p,false)
+        if next == '{' || next == '*' || (identifier(next) && (next != T_FROM || from_is_binding(mut p))) { f |= F_TYPEONLY; bump(mut p) }
+    }
+    if p.k == T_STR { token(mut p,N_STRING) }
+    else {
+        let more = true
+        if identifier(p.k) {
+            let j = next_id(p)
+            let b = p.at.to_u64()
+            if (f & F_TYPEONLY) != 0 { type_binding(mut p) } else { id(mut p,N_BINDING) }
+            if j == m+1 && p.out.nodes[m].kind() == N_QUALIFIER && p.out.nodes[m].op() == T_SOURCE &&
+                (p.k == '=' || p.k == ',') { error_at(mut p,D_MODULE) }
+            if p.ts && eat(mut p,'=') {
+                if p.k == T_REQUIRE && ahead(mut p,false) == '(' {
+                    let start = p.at.to_u64()
+                    let group = next_id(p)
+                    bump(mut p)
+                    bump(mut p)
+                    module_string(mut p)
+                    need(mut p,')')
+                    close(mut p,group,start,N_EXTERNALMODULE)
+                } else {
+                    if !identifier(p.k) { error_at(mut p,D_IDENTIFIER) }
+                    id(mut p,N_TYPENAME)
+                    while eat(mut p,'.') {
+                        if !identifier(p.k) { error_at(mut p,D_IDENTIFIER) }
+                        id(mut p,N_TYPENAME)
+                    }
+                }
+                semicolon(mut p)
+                close(mut p,m,a,N_IMPORTEQUALS | f)
+                return
+            }
+            close(mut p,j,b,N_IMPORTDEFAULT)
+            more = eat(mut p,',')
+        }
+        if more {
+            if p.k == '*' {
+                let j = next_id(p)
+                let b = p.at.to_u64()
+                bump(mut p)
+                need(mut p,T_AS)
+                if (f & F_TYPEONLY) != 0 { type_binding(mut p) } else { id(mut p,N_BINDING) }
+                close(mut p,j,b,N_IMPORTNAMESPACE)
+            } else if p.k == '{' { specifiers(mut p,true,(f & F_TYPEONLY) != 0) }
+            else { error_at(mut p,D_MODULE) }
+        }
+        need(mut p,T_FROM)
+        module_string(mut p)
+    }
+    attributes(mut p)
+    semicolon(mut p)
+    close(mut p,m,a,N_IMPORT | f)
+}
+priv fn export_stmt(mut p: Parser, m: u64, a: u64) {
+    need(mut p,T_EXPORT)
+    let decorated = next_id(p) > m
+    if decorated && (p.k == '@' || (p.k == T_DEFAULT && ahead(mut p,false) == '@')) { error_at(mut p,D_DECLARATION) }
+    let f: u32 = 0
+    let tag = N_EXPORT
+    if p.ts && p.k == T_TYPE {
+        let next = ahead(mut p,false)
+        if next == '{' || next == '*' { f = F_TYPEONLY; bump(mut p) }
+    }
+    if eat(mut p,T_DEFAULT) {
+        tag = N_EXPORTDEFAULT
+        if p.k == T_CLASS || p.k == T_FUNCTION || p.k == '@' ||
+           (p.k == T_ASYNC && ahead(mut p,true) == T_FUNCTION) ||
+           (p.ts && (p.k == T_INTERFACE || (p.k == T_ABSTRACT && ahead(mut p,true) == T_CLASS))) {
+            declaration(mut p,next_id(p),p.at.to_u64(),0,true,false)
+        } else { expr(mut p,ASSIGN); semicolon(mut p) }
+    } else if eat(mut p,'*') {
+        tag = N_EXPORTALL
+        if eat(mut p,T_AS) { module_name(mut p) }
+        need(mut p,T_FROM)
+        module_string(mut p)
+        attributes(mut p)
+        semicolon(mut p)
+    } else if p.k == '{' {
+        tag = N_EXPORTLIST
+        specifiers(mut p,false,false)
+        if eat(mut p,T_FROM) { module_string(mut p); attributes(mut p) }
+        semicolon(mut p)
+    } else if p.ts && eat(mut p,'=') {
+        expr(mut p,ASSIGN)
+        semicolon(mut p)
+        tag = N_EXPORTEQUALS
+    } else if p.ts && eat(mut p,T_AS) {
+        need(mut p,T_NAMESPACE)
+        id(mut p,N_NAME)
+        semicolon(mut p)
+        tag = N_NAMESPACEEXPORT
+    } else if p.ts && p.k == T_IMPORT {
+        import_stmt(mut p,next_id(p),p.at.to_u64(),0)
+        if next_id(p) > m && last(p).kind() != N_IMPORTEQUALS { error_at(mut p,D_MODULE) }
+    }
+    else if declaration_start(mut p) {
+        if p.k == T_AWAIT || p.k == T_USING { error_at(mut p,D_DECLARATION) }
+        declaration(mut p,next_id(p),p.at.to_u64(),0,false,false)
+    }
+    else { bad(mut p,D_DECLARATION) }
+    if decorated && ((tag != N_EXPORT && tag != N_EXPORTDEFAULT) ||
+        next_id(p) <= m || last(p).kind() != N_CLASSDECLARATION) { problem(mut p,D_DECLARATION,a,a+1,0) }
+    close(mut p,m,a,tag | f)
+}
+
+priv fn ts_enum(mut p: Parser, first: u64, a: u64, flags: u32) {
+    need(mut p,T_ENUM)
+    if p.k == T_AWAIT && !flag(p,IN_TS_BODY) &&
+        (flag(p,STATIC_INIT) || (flag(p,ALLOW_RETURN) && flag(p,ALLOW_AWAIT))) { error_at(mut p,D_IDENTIFIER) }
+    ts_declaration_id(mut p)
+    let old = p.ctx
+    p.ctx |= IN_TS_BODY | TS_CAPTURE
+    need(mut p,'{')
+    while p.k != '}' && p.k != T_EOF {
+        let b = p.at.to_u64()
+        let j = next_id(p)
+        let qualifier = key(mut p,false)
+        if eat(mut p,'=') { expr(mut p,ASSIGN) }
+        close(mut p,j,b,N_ENUMMEMBER | qualifier)
+        if !eat(mut p,',') { break }
+        progress(mut p,b)
+    }
+    need(mut p,'}')
+    p.ctx = old
+    close(mut p,first,a,N_ENUM | flags)
+}
+priv fn ts_namespace(mut p: Parser, first: u64, a: u64, flags: u32) {
+    let k = p.k
+    bump(mut p)
+    let external = k == T_MODULE && p.k == T_STR
+    if k != T_GLOBAL {
+        if p.lf { error_at(mut p,D_DECLARATION) }
+        if external { token(mut p,N_STRING); attributes(mut p) }
+        else {
+            ts_declaration_id(mut p)
+            while eat(mut p,'.') { id(mut p,N_NAME) }
+        }
+    }
+    if p.k == '{' {
+        let b = p.at.to_u64()
+        let j = next_id(p)
+        bump(mut p)
+        let old = p.ctx
+        p.ctx |= IN_TS_BODY | TS_CAPTURE
+        body(mut p,false,true,true)
+        p.ctx = old
+        need(mut p,'}')
+        close(mut p,j,b,N_MODULEBLOCK)
+    } else if external { semicolon(mut p) }
+    else { expected(mut p,'{') }
+    let tag = N_NAMESPACE | typed(k) | flags
+    if next_id(p) > first && last(p).kind() == N_MODULEBLOCK {
+        tag |= namespace_state(p.out,(next_id(p)-1).to_u32())
+    }
+    close(mut p,first,a,tag)
+}
+
+@inline(always)
+priv fn declaration_start(mut p: Parser) -> bool {
+    let k = p.k
+    if k == T_FUNCTION || k == T_CLASS || k == '@' || k == T_CONST || k == T_VAR { return true }
+    if k == T_LET || k == T_USING { return variable_start(mut p) }
+    if k == T_ASYNC {
+        let c = next_lead(p)
+        if (name_start(c) && c != 'f') || c == '(' { return false }
+        return ahead(mut p,true) == T_FUNCTION
+    }
+    if k == T_AWAIT { return await_using(mut p) }
+    if !p.ts { return false }
+    if k == T_ENUM { return true }
+    if k == T_ABSTRACT { return ahead(mut p,true) == T_CLASS }
+    if k == T_GLOBAL { return ahead(mut p,false) == '{' }
+    if k == T_INTERFACE || k == T_TYPE || k == T_MODULE || k == T_NAMESPACE || k == T_DECLARE {
+        let next = ahead(mut p,true)
+        if k == T_DECLARE {
+            return next == T_CONST || next == T_LET || next == T_VAR || next == T_FUNCTION ||
+                next == T_CLASS || next == T_ABSTRACT || next == T_ENUM || next == T_INTERFACE ||
+                next == T_TYPE || next == T_MODULE || next == T_NAMESPACE || next == T_GLOBAL ||
+                next == T_IMPORT || next == T_EXPORT || next == T_ASYNC
+        }
+        return identifier(next) || (k == T_MODULE && next == T_STR)
+    }
+    false
+}
+priv fn declaration(mut p: Parser, first: u64, a: u64, flags: u32, anonymous: bool, top: bool) {
+    let old = p.ctx
+    let f = flags
+    if p.k == '@' {
+        decorators(mut p)
+        if p.k != T_CLASS && p.k != T_EXPORT && !(p.ts && (p.k == T_ABSTRACT || p.k == T_DECLARE)) {
+            error_at(mut p,D_DECLARATION)
+        }
+    }
+    if p.ts && eat(mut p,T_DECLARE) {
+        f |= F_DECLARE
+        p.ctx |= AMBIENT
+        if p.lf || p.k == T_EXPORT { error_at(mut p,D_DECLARATION) }
+    }
+    if p.ts && eat(mut p,T_ABSTRACT) {
+        f |= F_ABSTRACT
+        if p.lf || p.k != T_CLASS { error_at(mut p,D_DECLARATION) }
+    }
+    if next_id(p) > first && p.k != T_CLASS && p.k != T_EXPORT { error_at(mut p,D_DECLARATION) }
+    if p.k == T_ASYNC {
+        f |= F_ASYNC
+        bump(mut p)
+        if p.lf || p.k != T_FUNCTION { error_at(mut p,D_DECLARATION) }
+    }
+
+    match p.k {
+        T_VAR | T_LET | T_CONST | T_AWAIT | T_USING => variables(mut p,first,a,f,false)
+        T_FUNCTION => function(mut p,first,a,f,true,anonymous)
+        T_CLASS => class_expr(mut p,first,a,f,true,anonymous)
+        T_EXPORT => {
+            if !top || (!p.module && !p.ts) { error_at(mut p,D_MODULE) }
+            if !enter(mut p) { return }
+            export_stmt(mut p,first,a)
+            leave(mut p)
+        }
+        T_TYPE => {
+            bump(mut p)
+            if p.lf { error_at(mut p,D_DECLARATION) }
+            type_binding(mut p)
+            if p.k == '<' { type_params(mut p,local_declaration(p.ctx)) }
+            need(mut p,'=')
+            if p.token_flags != 0 && word(p.k) { check_type_escape(mut p,true) }
+            if p.k == T_INTRINSIC && ahead(mut p,false) != '.' { token(mut p,N_KEYWORDTYPE | typed(T_INTRINSIC)) }
+            else { parse_type(mut p,false) }
+            semicolon(mut p)
+            close(mut p,first,a,N_TYPEALIAS | f)
+        }
+        T_INTERFACE => {
+            need(mut p,T_INTERFACE)
+            if p.lf { error_at(mut p,D_DECLARATION) }
+            type_binding(mut p)
+            if p.k == '<' { type_params(mut p,local_declaration(p.ctx)) }
+            if p.k == T_EXTENDS { heritage(mut p,N_HERITAGE) }
+            object_type(mut p,true)
+            close(mut p,first,a,N_INTERFACE | f)
+        }
+        T_ENUM => ts_enum(mut p,first,a,f)
+        T_MODULE | T_GLOBAL | T_NAMESPACE => ts_namespace(mut p,first,a,f)
+        _ => bad(mut p,D_DECLARATION)
+    }
+    p.ctx = old
+}
+
+// TS enum and namespace declarations have their own name grammar.
+// Scope checking distinguishes ambient, erased and emitted names.
+priv fn ts_declaration_id(mut p: Parser) {
+    if p.k == T_AWAIT || p.k == T_EVAL || p.k == T_ARGUMENTS { token(mut p,N_BINDING) }
+    else { id(mut p,N_BINDING) }
+}

@@ -1,0 +1,1 @@
+Package { name: "globin", ffi: Ffi { symbols: ["globin_parse_into","globin_value_into","globin_json_into","globin_visit_raw", "globin_visit_values_raw","globin_editor_raw","@indirect"] } }

@@ -1,0 +1,123 @@
+namespace globin
+
+// A position stops the run unless its low nibble accepts its high-nibble class.
+// Set bits for $, digits, A-O, P-Z/_, a-o, p-z are 1, 2, 4, 8, 16, 32.
+@inline(always) @overflow(wrap)
+priv fn breaks16(s: [u8], i: u64) -> u32 {
+    let x = std.simd.u8x16.load(s,i)
+    let a = std.simd.u8x16.from_array(HI_MASK).swizzle(x >> 4)
+    let b = std.simd.u8x16.from_array(LO_MASK).swizzle(x & std.simd.u8x16.splat(15))
+    ((a & b) == std.simd.u8x16.splat(0)).bitmask()
+}
+
+@inline(always) @overflow(wrap)
+priv fn breaks64(s: [u8], i: u64) -> u64 {
+    let x = std.simd.u8x64.load(s,i)
+    let a = std.simd.u8x64.from_array(HI_MASK_W).swizzle(x >> 4)
+    let b = std.simd.u8x64.from_array(LO_MASK_W).swizzle(x & std.simd.u8x64.splat(15))
+    ((a & b) == std.simd.u8x64.splat(0)).bitmask()
+}
+
+// Cached mask bits are a pure function of the source. A speculative
+// rewind can reuse them whenever the new offset is inside the same run.
+@inline(always) @overflow(wrap)
+priv fn ascii_end(mut p: Parser, start: u64) -> u64 {
+    let i = start
+    let delta = i-p.mask_at
+    if delta < 64 {
+        let seen = p.mask >> delta
+        if seen != 0 { return i+seen.trailing_zeros() }
+        i = p.mask_at+64
+    }
+    while i+64 <= p.src.len() {
+        let mask = breaks64(p.src,i)
+        p.mask_at = i
+        p.mask = mask
+        if mask != 0 { return i+mask.trailing_zeros() }
+        i += 64
+    }
+    while i+16 <= p.src.len() {
+        let m = breaks16(p.src,i)
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < p.src.len() && name_part(p.src[i]) { i += 1 }
+    i
+}
+
+@overflow(wrap)
+priv fn extended_name(mut p: Parser, start: u64, pos: u64) -> u64 {
+    let i = pos
+    while i < p.src.len() {
+        let c = p.src[i]
+        if c == '\\' {
+            p.token_flags |= F_ESCAPED
+            let before = i
+            i += 1
+            if ch(p.src,i) != 'u' {
+                problem(mut p,D_ESCAPE,before,i,0)
+                break
+            }
+            i += 1
+            let cp = hex_escape(p.src, mut i, 4)
+            if !valid_cp(cp,before == start) { problem(mut p,D_IDENTIFIER,before,i,0) }
+        } else if c >= 128 {
+            let cp = scalar(p.src,i)
+            if !valid_cp(cp,i == start) { break }
+            i += width(c)
+        } else if name_part(c) {
+            i += 1
+        } else { break }
+    }
+    if i == start {
+        i = if i < p.src.len() { i + width(p.src[i]) } else { i }
+        problem(mut p,D_IDENTIFIER,start,i,0)
+    }
+    i
+}
+
+// Restrict the keyword buffer to the longest possible cooked keyword.
+@overflow(wrap)
+priv fn escaped_keyword(s: [u8]) -> u32 {
+    let tmp: [u8; 12] = [0;12]
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < s.len() && j < 12 {
+        let c = s[i]
+        i += 1
+        if c == '\\' {
+            if ch(s,i) != 'u' { return T_ID }
+            i += 1
+            let value = hex_escape(s,mut i,4)
+            // A rejected escaped NUL must not alias the zero padding used by
+            // the register-sized keyword lookup during error recovery.
+            if value == 0 || value >= 128 { return T_ID }
+            tmp[j] = value.to_u8()
+        } else { tmp[j] = c }
+        j += 1
+    }
+    if i != s.len() { return T_ID }
+    keyword(tmp[0..12],0,j)
+}
+priv fn cooked_word(s: [u8]) -> u32 {
+    let k = escaped_keyword(s)
+    // Escaped contextual words are still IdentifierNames but cannot introduce a
+    // JS declaration, async modifier or module clause. Preserve strict-reserved
+    // names and the TS global augmentation head.
+    if k >= T_SOFT && k != T_AWAIT && k != T_YIELD && k != T_LET && k != T_STATIC &&
+        k != T_PACKAGE && k != T_INTERFACE && k != T_IMPLEMENTS && k != T_PUBLIC &&
+        k != T_PROTECTED && k != T_PRIVATE && k != T_GLOBAL && k != T_ARGUMENTS && k != T_EVAL { return T_ID }
+    k
+}
+@inline(always) @overflow(wrap)
+priv fn name_token(mut p: Parser, start: u64, ascii: bool) -> u32 {
+    let i = if ascii { ascii_end(mut p,start) } else { start }
+    let c = ch(p.src,i)
+    if c >= 128 || c == '\\' {
+        let j = extended_name(mut p,start,i)
+        if p.out.stopped { return T_EOF }
+        p.end = j.to_u32()
+        if p.token_flags != 0 { return cooked_word(p.src[start..j]) }
+    } else { p.end = i.to_u32() }
+    keyword(p.src,start,p.end.to_u64())
+}

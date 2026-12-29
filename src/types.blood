@@ -1,0 +1,607 @@
+namespace globin
+
+// Split shift and assignment tokens one bracket at a time in type position. Re-lex the
+// full remainder, since the last > of >>= may instead start an arrow or comparison.
+@inline(always)
+priv fn is_close(k: u32) -> bool {
+    k == '>' || k == T_RS || k == T_URS || k == T_GE || k == T_RSASSIGN || k == T_URSASSIGN
+}
+@inline(always)
+priv fn close_angle(mut p: Parser) {
+    if is_close(p.k) { p.end = p.at + 1; bump(mut p) } else { expected(mut p,'>') }
+}
+@inline(always)
+priv fn open_angle(mut p: Parser) {
+    if p.k == '<' || p.k == T_LS { p.end = p.at + 1; bump(mut p) } else { expected(mut p,'<') }
+}
+
+priv fn type_args(mut p: Parser) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    open_angle(mut p)
+    let trailing: u32 = 0
+    if is_close(p.k) { error_at(mut p,D_TYPE) }
+    while p.k != T_EOF && !is_close(p.k) {
+        let start = p.at.to_u64()
+        if !list_type_start(mut p) { error_at(mut p,D_TYPE) }
+        parse_type(mut p,false)
+        if !eat(mut p,',') { break }
+        if is_close(p.k) { trailing = F_TRAILING; break }
+        progress(mut p,start)
+    }
+    if !is_close(p.k) && p.trial > 0 { reject_args(mut p,a) }
+    close_angle(mut p)
+    close(mut p,m,a,N_TYPEARGUMENTS | trailing)
+}
+@inline(always)
+priv fn follows_args(k: u32, lf: bool) -> bool {
+    if k == '(' || k == 96 || k == '.' || k == T_OPT { return true }
+    // A right angle is still a possible generic delimiter before a
+    // comparison or shift is re-scanned. A left shift can continue f<T>.
+    if k == '>' || k == '<' || k == '+' || k == '-' || k == T_GE || k == T_RS || k == T_URS ||
+        k == T_RSASSIGN || k == T_URSASSIGN { return false }
+    if !lf && (k == '[' || k == '{' || k == T_INC || k == T_DEC) { return false }
+    if lf || k == T_AS || k == T_SATISFIES || k == T_IN || k == T_INSTANCEOF { return true }
+    !word(k) && k != T_NUM && k != T_STR && k != T_BIG && k != T_HASHNAME && k != '!' && k != '~'
+}
+priv fn try_type_args(mut p: Parser, level: u32) -> bool {
+    if memo_negative(p,p.at.to_u64(),NON_TYPE_ARGS) { return false }
+    let m = mark(p)
+    p.trial += 1
+    type_args(mut p)
+    p.trial -= 1
+    if p.out.diagnostics.len() == m.errors && ch(p.src,p.prev.to_u64()) != '=' && ch(p.src,p.prev.to_u64()) != '>' &&
+        ((level == LHS && (p.k == '{' || p.k == T_IMPLEMENTS)) || follows_args(p.k,p.lf)) { return true }
+    rewind(mut p,m)
+    false
+}
+
+// A contextual modifier can still be the name before a separator.
+// Before another word on that line TypeScript treats it as a modifier.
+@inline(always)
+priv fn contextual_type_modifier(k: u32) -> bool {
+    modifier_token(k) || k == T_ASYNC || k == T_ACCESSOR || k == T_STATIC || k == T_OUT
+}
+// Type-only names in a nested signature are not runtime bindings.
+// Declaration parameters use the surrounding declaration context.
+@inline(always)
+priv fn nested_type(p: Parser) -> bool {
+    flag(p,IN_CLASS | ALLOW_RETURN | TYPE_MEMBERS | IN_TS_BODY | STATIC_INIT)
+}
+@inline(always)
+priv fn local_declaration(ctx: u32) -> bool {
+    (ctx & IN_TS_BODY) != 0 || ((ctx & ALLOW_RETURN) != 0 && (ctx & (ALLOW_AWAIT | STATIC_INIT)) == 0)
+}
+priv fn type_parameter_name(mut p: Parser, local: bool) {
+    let t = if p.token_flags != 0 && p.k == T_ID {
+        escaped_keyword(p.src[p.at.to_u64()..p.end.to_u64()])
+    } else { p.k }
+    if contextual_type_modifier(t) && word(ahead(mut p,true)) {
+        error_at(mut p,if p.token_flags != 0 { D_IDENTIFIER } else { D_MODIFIER })
+    }
+    if p.k == T_AWAIT {
+        if !local && (p.module || flag(p,ALLOW_AWAIT | STATIC_INIT)) { error_at(mut p,D_IDENTIFIER) }
+        token(mut p,N_BINDING)
+    } else { type_binding(mut p) }
+}
+
+// The return value disambiguates a single unconstrained parameter from an opening JSX tag.
+priv fn type_params(mut p: Parser, local: bool) -> bool {
+    let m = next_id(p)
+    let a = p.at.to_u64()
+    open_angle(mut p)
+    let distinguishing = false
+    let simple = true
+    let flags: u32 = 0
+    if is_close(p.k) { error_at(mut p,D_TYPE) }
+    while !is_close(p.k) && p.k != T_EOF {
+        let j = next_id(p)
+        let before = p.at.to_u64()
+        // A bare out before a comma, default or closer is the parameter
+        // name. Before a word on this line it introduces a modifier,
+        // including when a reserved word will be diagnosed as the name.
+        while p.k == T_CONST || p.k == T_IN || (p.k == T_OUT && word(ahead(mut p,true))) {
+            // The first TSX arrow parameter may start with one const.
+            if j == m && (p.k != T_CONST || before != p.at.to_u64()) { simple = false }
+            if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+            token(mut p,N_QUALIFIER | typed(p.k))
+            if p.lf { error_at(mut p,D_MODIFIER) }
+        }
+        type_parameter_name(mut p,local)
+        if eat(mut p,T_EXTENDS) {
+            distinguishing = true
+            if p.k == T_CLASS || p.k == T_DELETE || p.k == T_IN || p.k == T_INSTANCEOF || p.k == T_SUPER ||
+                (p.k == T_AWAIT && !local && (p.module || flag(p,ALLOW_AWAIT | STATIC_INIT))) { error_at(mut p,D_TYPE) }
+            parse_type(mut p,false)
+        }
+        let init = eat(mut p,'=')
+        if init { distinguishing = true; parse_type(mut p,false) }
+        close(mut p,j,before,N_TYPEPARAMETER | if init { F_INITIALIZER } else { 0 })
+        if !eat(mut p,',') { break }
+        distinguishing = true
+        if is_close(p.k) { flags = F_TRAILING; break }
+        progress(mut p,before)
+    }
+    close_angle(mut p)
+    close(mut p,m,a,N_TYPEPARAMETERS | flags)
+    distinguishing && simple
+}
+
+priv fn annotation(mut p: Parser, returns: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    need(mut p,':')
+    parse_type(mut p,returns)
+    close(mut p,m,a,N_TYPEANNOTATION)
+}
+@inline(always)
+priv fn keyword_type(k: u32) -> bool {
+    (k > T_INTRINSIC && k <= T_UNDEFINED) || k == T_VOID || k == T_THIS || k == T_NULL
+}
+priv fn type_path(mut p: Parser, query: bool) {
+    if p.k == T_THIS { token(mut p,N_THIS) } else { id(mut p,N_TYPENAME) }
+    while eat(mut p,'.') {
+        // A type query uses value properties, including private class names.
+        // Keep them in the same lexical private environment as member access.
+        if query && p.k == T_HASHNAME { token(mut p,N_PRIVATENAME) }
+        else { id(mut p,N_TYPENAME) }
+    }
+    if !p.lf && (p.k == '<' || (!query && p.k == T_LS)) { type_args(mut p) }
+}
+
+priv fn tuple(mut p: Parser) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    bump(mut p)
+    let trailing: u32 = 0
+    while p.k != ']' && p.k != T_EOF {
+        let before = p.at.to_u64()
+        let j = next_id(p)
+        let f: u32 = 0
+        if eat(mut p,T_ELLIPSIS) { f |= F_GENERATOR }
+        if f == 0 && !list_type_start(mut p) { error_at(mut p,D_TYPE) }
+        if word(p.k) {
+            let t = ahead(mut p,false)
+            if t == ':' || t == '?' {
+                if !flag(p,AMBIENT) && ((flag(p,STRICT) && strict_reserved(p.k)) ||
+                    (p.module && p.k == T_AWAIT && !nested_type(p))) { error_at(mut p,D_STRICT) }
+                let saved = mark(p)
+                token(mut p,N_NAME)
+                let opt = eat(mut p,'?')
+                if eat(mut p,':') {
+                    if opt { f |= F_OPTIONAL }
+                } else { rewind(mut p,saved) }
+            }
+        }
+        parse_type(mut p,false)
+        if p.k == '?' {
+            // e.g. [A | B?] applies the question mark to B. A tuple
+            // element needs [(A | B)?] to make the entire union optional.
+            if (f & F_GENERATOR) != 0 || (next_id(p) > j && !optional_element(last(p).kind())) { error_at(mut p,D_TYPE) }
+            bump(mut p)
+            f |= F_OPTIONAL
+        }
+        close(mut p,j,before,N_TUPLEITEM | f)
+        if !eat(mut p,',') { break }
+        if p.k == ']' { trailing = F_TRAILING }
+        progress(mut p,before)
+    }
+    need(mut p,']')
+    close(mut p,m,a,N_TUPLE | trailing)
+}
+priv fn index_signature_start(mut p: Parser) -> bool {
+    let m = mark(p)
+    p.trial += 1
+    bump(mut p)
+    let ok = word(p.k)
+    if ok { bump(mut p) }
+    let result = ok && p.k == ':'
+    p.trial -= 1
+    rewind(mut p,m)
+    result
+}
+priv fn index_signature(mut p: Parser) {
+    need(mut p,'[')
+    if p.k == T_AWAIT { token(mut p,N_BINDING) } else { id(mut p,N_BINDING) }
+    annotation(mut p,false)
+    need(mut p,']')
+    if p.k == ':' { annotation(mut p,false) }
+}
+
+priv fn is_mapped(mut p: Parser) -> bool {
+    if p.k != '[' && p.k != T_READONLY && p.k != '-' && p.k != '+' { return false }
+    let m = mark(p)
+    p.trial += 1
+    if p.k == '-' || p.k == '+' { bump(mut p) }
+    if p.k == T_READONLY { bump(mut p) }
+    let brackets = eat(mut p,'[')
+    let name = word(p.k)
+    if name { bump(mut p) }
+    let result = brackets && name && p.k == T_IN
+    p.trial -= 1
+    rewind(mut p,m)
+    result
+}
+
+priv fn mapped(mut p: Parser) -> u32 {
+    let f: u32 = 0
+    if p.k == '-' || p.k == '+' { token(mut p,N_QUALIFIER | typed(p.k)) }
+    if eat(mut p,T_READONLY) { f |= F_READONLY }
+    need(mut p,'[')
+    type_binding(mut p)
+    need(mut p,T_IN)
+    parse_type(mut p,false)
+    if eat(mut p,T_AS) { parse_type(mut p,false) }
+    need(mut p,']')
+    if p.k == '-' || p.k == '+' { token(mut p,N_QUALIFIER | typed(p.k)) }
+    if eat(mut p,'?') { f |= F_OPTIONAL }
+    if p.k == ':' { annotation(mut p,false) }
+    if p.k == ';' || p.k == ',' { bump(mut p) }
+    f
+}
+
+priv fn type_member(mut p: Parser, local: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let f: u32 = 0
+    let tag = N_PROPERTYSIGNATURE
+    if p.k == T_READONLY && quick_key_start(mut p) { bump(mut p); f |= F_READONLY }
+    if p.k == T_NEW {
+        let t = ahead(mut p,false)
+        if t == '(' || t == '<' {
+            if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+            tag = N_CONSTRUCTSIGNATURE
+            bump(mut p)
+        }
+    }
+    if p.k == '[' && index_signature_start(mut p) {
+        index_signature(mut p)
+        tag = N_INDEXSIGNATURE
+    } else {
+        if p.k != '(' && p.k != '<' {
+            f |= accessor(mut p)
+            f |= key(mut p,false)
+            if eat(mut p,'?') { f |= F_OPTIONAL }
+            if p.k == '(' || p.k == '<' { tag = N_METHODSIGNATURE }
+        } else if tag != N_CONSTRUCTSIGNATURE { tag = N_CALLSIGNATURE }
+        if p.k == '<' { type_params(mut p,local) }
+        if p.k == '(' { params(mut p,true,false,true) }
+        else if tag != N_PROPERTYSIGNATURE || (f & 0xff00) != 0 { expected(mut p,'(') }
+        if p.k == ':' { annotation(mut p,tag != N_PROPERTYSIGNATURE) }
+    }
+    if p.k == ';' || p.k == ',' { bump(mut p) }
+    else if !p.lf && p.k != '}' { error_at(mut p,D_SEMICOLON) }
+    close(mut p,m,a,tag | f)
+}
+priv fn object_type(mut p: Parser, declaration: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    if !eat(mut p,'{') { expected(mut p,'{'); leaf(mut p,a,a,N_ERROR); return }
+    let tag = N_OBJECTTYPE
+    if is_mapped(mut p) { tag = N_MAPPEDTYPE | mapped(mut p) }
+    else {
+        let old = p.ctx
+        p.ctx |= TYPE_MEMBERS
+        while p.k != '}' && p.k != T_EOF {
+            let start = p.at.to_u64()
+            type_member(mut p,!declaration || local_declaration(old))
+            progress(mut p,start)
+        }
+        p.ctx = old
+    }
+    need(mut p,'}')
+    close(mut p,m,a,tag)
+}
+
+priv fn function_type(mut p: Parser, constructor: bool, generic: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let f: u32 = 0
+    if constructor {
+        if eat(mut p,T_ABSTRACT) { f |= F_ABSTRACT }
+        need(mut p,T_NEW)
+    }
+    if generic || p.k == '<' { type_params(mut p,nested_type(p) || flag(p,AMBIENT)) }
+    params(mut p,true,false,nested_type(p))
+    need(mut p,T_ARROW)
+    parse_type(mut p,true)
+    close(mut p,m,a,f | if constructor { N_CONSTRUCTORTYPE } else { N_FUNCTIONTYPE })
+}
+priv fn paren_type(mut p: Parser) {
+    let m = mark(p)
+    p.trial += 1
+    params(mut p,true,false,nested_type(p))
+    p.trial -= 1
+    if p.k == T_ARROW && p.out.diagnostics.len() == m.errors {
+        bump(mut p)
+        parse_type(mut p,true)
+        close(mut p,m.nodes,m.at,N_FUNCTIONTYPE)
+        return
+    }
+    rewind(mut p,m)
+    need(mut p,'(')
+    parse_type(mut p,false)
+    need(mut p,')')
+    close(mut p,m.nodes,m.at,N_PARENTHESIZEDTYPE)
+}
+
+priv fn import_type(mut p: Parser) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    need(mut p,T_IMPORT)
+    need(mut p,'(')
+    if p.k == T_STR { token(mut p,N_STRING) } else { parse_type(mut p,false) }
+    if eat(mut p,',') {
+        if p.k == '{' {
+            object(mut p,false,false)
+            validate_import_options(mut p)
+        } else { expected(mut p,'{') }
+    }
+    need(mut p,')')
+    if eat(mut p,'.') {
+        if !flag(p,AMBIENT) && ((flag(p,STRICT) && strict_reserved(p.k)) ||
+            (p.module && p.k == T_AWAIT && !nested_type(p))) { error_at(mut p,D_STRICT) }
+        // The qualifier after this dot is a property, even if it
+        // happens to be spelled "this".
+        if p.k == T_THIS { p.k = T_ID }
+        type_path(mut p,false)
+    } else if p.k == '<' { type_args(mut p) }
+    close(mut p,m,a,N_IMPORTTYPE)
+}
+
+priv fn type_atom(mut p: Parser, operand: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let k = p.k
+    if p.token_flags != 0 && word(k) { check_type_escape(mut p,false) }
+    if k == T_ID {
+        type_path(mut p,false)
+        close(mut p,m,a,N_TYPEREFERENCE)
+        return
+    }
+    if keyword_type(k) && (k == T_NULL || k == T_VOID || (!maybe_ahead(p,'.') || ahead(mut p,false) != '.')) {
+        token(mut p,N_KEYWORDTYPE | typed(k))
+        return
+    }
+    if (k == T_KEYOF || k == T_READONLY || k == T_UNIQUE) && (!maybe_ahead(p,'.') || ahead(mut p,false) != '.') {
+        bump(mut p)
+        if enter(mut p) { type_postfix(mut p,true); leave(mut p) }
+        close(mut p,m,a,N_OPERATORTYPE | typed(k))
+    } else if k == T_INFER && (!maybe_ahead(p,'.') || ahead(mut p,false) != '.') {
+        bump(mut p)
+        if p.k == T_AWAIT && nested_type(p) { token(mut p,N_BINDING) }
+        else { type_binding(mut p) }
+        if p.k == T_EXTENDS {
+            let saved = mark(p)
+            need(mut p,T_EXTENDS)
+            if enter(mut p) { union_type(mut p); leave(mut p) }
+            if p.k == '?' && !flag(p,IN_EXTENDS) { rewind(mut p,saved) }
+        }
+        close(mut p,m,a,N_INFERTYPE)
+    } else if k == T_TYPEOF {
+        need(mut p,T_TYPEOF)
+        // Unlike a bare reference, a type query leaves << for the
+        // enclosing expression. '< <' still opens two type lists.
+        if p.k == T_IMPORT { import_type(mut p) } else { type_path(mut p,true) }
+        close(mut p,m,a,N_QUERYTYPE)
+    } else if k == T_IMPORT { import_type(mut p) }
+    // An operator takes a postfix type. In a return annotation like
+    // (x:T): keyof (U) => x, the arrow belongs to the value expression.
+    else if operand && k == '(' {
+        bump(mut p)
+        parse_type(mut p,false)
+        need(mut p,')')
+        close(mut p,m,a,N_PARENTHESIZEDTYPE)
+    }
+    else if !operand && (k == T_NEW || (k == T_ABSTRACT && ahead(mut p,false) == T_NEW)) { function_type(mut p,true,false) }
+    else if k == '(' { paren_type(mut p) }
+    else if !operand && k == '<' { function_type(mut p,false,true) }
+    else if k == '[' { tuple(mut p) }
+    else if k == '{' { object_type(mut p,false) }
+    else if k == 96 {
+        quasi(mut p,false,true)
+        if next_id(p) == m+2 {
+            set_tag(mut p,m+1,N_TEMPLATE)
+            close(mut p,m,a,N_LITERALTYPE)
+        }
+    }
+    else if k == '-' || k == T_NUM || k == T_BIG || k == T_STR || k == T_TRUE || k == T_FALSE {
+        let minus = eat(mut p,'-')
+        if minus && p.k != T_NUM && p.k != T_BIG { error_at(mut p,D_TYPE) }
+        let n = match p.k {
+            T_NUM => N_NUMBER
+            T_BIG => N_BIGINT
+            T_STR => N_STRING
+            _ => N_BOOLEAN | typed(p.k)
+        }
+        token(mut p,n)
+        if minus { close(mut p,m,a,N_UNARY | typed('-') | F_PREFIX) }
+        close(mut p,m,a,N_LITERALTYPE)
+    } else if word(k) && !declaration_after_gap(mut p) {
+        type_path(mut p,false)
+        close(mut p,m,a,N_TYPEREFERENCE)
+    } else {
+        error_at(mut p,D_TYPE)
+        leaf(mut p,a,a,N_ERROR)
+    }
+}
+
+priv fn type_postfix(mut p: Parser, operand: bool) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    type_atom(mut p,operand)
+    // A direct infer binder is a type operator, not a postfix operand.
+    // Explicit parentheses make (infer T)[] an array of the inferred type.
+    if p.k == '[' && !p.lf && next_id(p) > m && last(p).kind() == N_INFERTYPE { error_at(mut p,D_TYPE) }
+    while p.k == '[' && !p.lf {
+        bump(mut p)
+        if eat(mut p,']') { close(mut p,m,a,N_ARRAYTYPE) }
+        else {
+            // The word beginning an indexed access must be a type
+            // starter. This restriction does not apply after a dot.
+            if !list_type_start(mut p) { error_at(mut p,D_TYPE) }
+            parse_type(mut p,false)
+            need(mut p,']')
+            close(mut p,m,a,N_INDEXEDTYPE)
+        }
+    }
+}
+priv fn intersection(mut p: Parser) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let has = eat(mut p,'&')
+    type_postfix(mut p,false)
+    while eat(mut p,'&') { has = true; type_postfix(mut p,false) }
+    if has { close(mut p,m,a,N_INTERSECTION) }
+}
+priv fn union_type(mut p: Parser) {
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    let has = eat(mut p,'|')
+    intersection(mut p)
+    while eat(mut p,'|') { has = true; intersection(mut p) }
+    if has { close(mut p,m,a,N_UNION) }
+}
+priv fn starts_assertion(mut p: Parser) -> bool {
+    let next = ahead(mut p,true)
+    next != T_IS && (identifier(next) || next == T_THIS)
+}
+
+// Complete an annotation atom before a definite boundary. A right angle
+// can still be the start of a shift, so lex it in full for close_angle.
+@inline(always) @overflow(wrap)
+priv fn short_type(mut p: Parser) -> bool {
+    let k = p.k
+    if k != T_ID && !keyword_type(k) { return false }
+    let end = p.end.to_u64()
+    if end >= p.src.len() || p.token_flags != 0 { return false }
+    let c = p.src[end]
+    if !end_expr(c.to_u32(),ASSIGN) && c != '>' && c != '{' { return false }
+    if k == T_ID {
+        let first = next_id(p)
+        let a = p.at.to_u64()
+        leaf(mut p,a,end,N_TYPENAME)
+        put(mut p,first,a,end,N_TYPEREFERENCE)
+    } else {
+        leaf(mut p,p.at.to_u64(),end,N_KEYWORDTYPE | typed(k))
+    }
+    if c == '>' { bump(mut p); return true }
+    p.prev = p.end
+    p.at = p.end
+    p.end += 1
+    p.k = c.to_u32()
+    p.lf = false
+    true
+}
+
+priv fn parse_type(mut p: Parser, predicate: bool) {
+    if !enter(mut p) { return }
+    if short_type(mut p) { leave(mut p); return }
+    let ctx = p.ctx
+    p.ctx &= ~IN_EXTENDS
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    if predicate && p.k == T_ASSERTS && starts_assertion(mut p) {
+        bump(mut p)
+        predicate_parameter(mut p)
+        if eat(mut p,T_IS) { parse_type(mut p,false) }
+        close(mut p,m,a,N_PREDICATETYPE | typed(T_ASSERTS))
+    } else if predicate && (identifier(p.k) || p.k == T_THIS) && maybe_ahead(p,'i') && ahead(mut p,true) == T_IS {
+        // A parameter named "keyof" or "infer" still denotes a value.
+        predicate_parameter(mut p)
+        need(mut p,T_IS)
+        parse_type(mut p,false)
+        close(mut p,m,a,N_PREDICATETYPE)
+    } else {
+        union_type(mut p)
+        if !p.lf && p.k == T_EXTENDS {
+            need(mut p,T_EXTENDS)
+            p.ctx |= IN_EXTENDS
+            union_type(mut p)
+            p.ctx &= ~IN_EXTENDS
+            need(mut p,'?')
+            parse_type(mut p,false)
+            need(mut p,':')
+            parse_type(mut p,false)
+            close(mut p,m,a,N_CONDITIONALTYPE)
+        }
+    }
+    p.ctx = ctx
+    leave(mut p)
+}
+priv fn heritage(mut p: Parser, tag: u32) {
+    if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+    let a = p.at.to_u64()
+    let m = next_id(p)
+    bump(mut p)
+    while true {
+        let j = next_id(p)
+        let pos = p.at.to_u64()
+        if p.k == T_AWAIT && flag(p,ALLOW_AWAIT | STATIC_INIT) && !flag(p,IN_TS_BODY) { error_at(mut p,D_TYPE) }
+        type_path(mut p,false)
+        close(mut p,j,pos,N_IMPLEMENTSITEM)
+        if !eat(mut p,',') { break }
+        if p.k == '{' { problem(mut p,D_TYPE,p.prev.to_u64()-1,p.prev.to_u64(),0); break }
+    }
+    close(mut p,m,a,tag)
+}
+
+// Names erased with the type do not bind a runtime eval or arguments.
+priv fn type_binding(mut p: Parser) {
+    // An ambient context relaxes runtime declaration names. Type parameters
+    // and interface or alias declarations still disallow module await.
+    if p.k == T_AWAIT && local_declaration(p.ctx) { token(mut p,N_BINDING); return }
+    if p.k == T_AWAIT && p.module && flag(p,AMBIENT) { error_at(mut p,D_IDENTIFIER) }
+    if p.k == T_EVAL || p.k == T_ARGUMENTS { token(mut p,N_BINDING) }
+    else { id(mut p,N_BINDING) }
+}
+
+@cold
+priv fn check_type_escape(mut p: Parser, alias: bool) {
+    let k = escaped_keyword(p.src[p.at.to_u64()..p.end.to_u64()])
+    if k == T_THIS || k == T_VOID || k == T_NULL || k == T_FALSE || k == T_TRUE ||
+        ((keyword_type(k) || k == T_KEYOF || k == T_UNIQUE || k == T_READONLY || k == T_INFER ||
+            (alias && k == T_INTRINSIC)) && (!maybe_ahead(p,'.') || ahead(mut p,false) != '.')) { error_at(mut p,D_IDENTIFIER) }
+}
+
+priv fn predicate_parameter(mut p: Parser) {
+    if p.k == T_THIS {
+        if p.token_flags != 0 { error_at(mut p,D_IDENTIFIER) }
+        token(mut p,N_KEYWORDTYPE | typed(T_THIS))
+    } else {
+        check_id(mut p,false)
+        id(mut p,N_TYPEPREDICATENAME)
+    }
+}
+
+// A list element must begin a type. Standalone references admit a
+// wider range of words. Non-words are validated by type_atom.
+@inline(always)
+priv fn list_type_start(mut p: Parser) -> bool {
+    let k = p.k
+    if k == '(' {
+        k = inner_type_start(mut p)
+        // A possible parameter modifier also makes a parenthesized
+        // construct a candidate type. The type parser decides the rest.
+        if k == T_IN || k == T_CONST || k == T_DEFAULT || k == T_EXPORT { return true }
+    }
+    k < T_KEYWORD || k >= T_SOFT || k == T_VOID || k == T_THIS || k == T_TRUE || k == T_FALSE ||
+        k == T_NULL || k == T_TYPEOF || k == T_NEW || k == T_FUNCTION || k == T_IMPORT
+}
+
+// Only list-element lookahead looks through parentheses. Checking
+// iteratively keeps the native stack bounded for very deep type lists.
+priv fn inner_type_start(mut p: Parser) -> u32 {
+    let original = mark(p)
+    p.trial += 1
+    while p.k == '(' && !p.out.stopped { bump(mut p) }
+    p.trial -= 1
+    let word = p.k
+    rewind(mut p,original)
+    word
+}
+
+priv fn optional_element(k: u32) -> bool {
+    k != N_UNION && k != N_INTERSECTION && k != N_OPERATORTYPE &&
+        k != N_FUNCTIONTYPE && k != N_CONSTRUCTORTYPE && k != N_CONDITIONALTYPE
+}
