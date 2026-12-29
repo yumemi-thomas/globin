@@ -141,3 +141,23 @@ test "capture lookup is iterative even when paths exceed direct depth" {
     let t = parse(s,Options {language:.Ts,check:true})
     assert t.ok() && t.heap
 }
+
+test "borrow names only when the source already holds their value" {
+    let src = "const π = 1; const \\u0061 = π; class C { #field = \\u0061; }"
+    let tree = parse(src, Options {})
+    assert tree.ok()
+    let borrowed: u32 = 0
+    let escaped: u32 = 0
+    let tmp = std.bytes.Bytes.new()
+    for n in tree.nodes {
+        if n.borrowed_name(src) is .Some(s) {
+            assert n.decode_into(src,mut tmp) && tmp.view_of().eq(s)
+            if n.kind() == N_PRIVATENAME { assert s.eq("field") }
+            borrowed += 1
+        } else if n.has(F_ESCAPED) {
+            assert n.decode_into(src,mut tmp) && tmp.view_of().eq("a")
+            escaped += 1
+        }
+    }
+    assert borrowed == 4 && escaped == 2
+}

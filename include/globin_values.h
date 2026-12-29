@@ -33,6 +33,30 @@ typedef struct globin_Value {
     uint64_t bits;
 } globin_Value;
 
+/* Borrow a cooked identifier from a successful parse of this exact source.
+   GLOBIN_NO_VALUE means an escaped name (use globin_value_into), an
+   invalid span, or a different node kind. No values index is required. */
+static inline globin_Value globin_borrowed_name(const uint8_t *source, size_t bytes, globin_Node n) {
+    globin_Value result = {GLOBIN_NO_VALUE,NULL,0,0};
+    if (!source || (n.tag & (GLOBIN_F_ESCAPED | GLOBIN_F_INVALID)) ||
+        n.end <= n.start || n.end > bytes) return result;
+    const uint32_t k = globin_kind(n);
+    switch (k) {
+        case GLOBIN_N_PRIVATENAME:
+            if (n.end-n.start < 2 || source[n.start] != '#') return result;
+            ++n.start;
+            break;
+        case GLOBIN_N_IDENTIFIER: case GLOBIN_N_BINDING: case GLOBIN_N_NAME:
+        case GLOBIN_N_LABEL: case GLOBIN_N_JSXNAME: case GLOBIN_N_TYPENAME:
+        case GLOBIN_N_TYPEPREDICATENAME: break;
+        default: return result;
+    }
+    result.kind = GLOBIN_TEXT;
+    result.text = source+n.start;
+    result.size = n.end-n.start;
+    return result;
+}
+
 typedef uint32_t (*globin_values_visitor)(void *user, size_t index, const globin_View *view);
 
 typedef struct globin_ValuesContext {

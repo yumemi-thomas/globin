@@ -1,0 +1,20 @@
+namespace globin
+
+/// Borrow the cooked name directly from the original source when possible.
+/// For escaped names use decode_into, or Values.text for repeated access.
+/// Pass a node from a successful parse of this exact source.
+@inline(always)
+pub fn Node.borrowed_name(n: Node, source: [u8]) -> Option<[u8]> {
+    if n.has(F_ESCAPED | F_INVALID) || n.end <= n.start || n.end.to_u64() > source.len() {
+        return .None
+    }
+    let k = n.kind()
+    if (k < N_IDENTIFIER || k > N_LABEL) && k != N_TYPENAME &&
+        k != N_TYPEPREDICATENAME && k != N_JSXNAME { return .None }
+    let raw = n.raw(source)
+    if k == N_PRIVATENAME {
+        if raw.len() < 2 || raw[0] != '#' { return .None }
+        return .Some(raw[1..raw.len()])
+    }
+    .Some(raw)
+}

@@ -150,6 +150,18 @@ declaration share a bit. The [AST guide](ast.md) describes child roles.
 
 ## Reading values
 
+For a name from a successful parse, call `n.borrowed_name(bytes)` with the
+original source. It returns the cooked bytes as a borrowed slice for plain
+identifiers, bindings, properties, private names (without the hash), labels,
+JSX names, type references and type predicates. Unicode needs no copy.
+Escaped names, invalid spans and other node kinds return `.None`. For an
+escaped identifier use `decode_into` or the existing `Values.text` index.
+
+The C equivalent is `globin_borrowed_name(source, bytes, node)`. Its
+`GLOBIN_TEXT` result points into the original source. If a known identifier
+returns `GLOBIN_NO_VALUE`, use `globin_value_into` for decoding. Neither
+accessor builds an index or extends the source lifetime.
+
 `n.raw(bytes)` returns the literal byte interval. `n.content(bytes)` removes
 outer delimiters on quoted strings, the private-name hash or the bigint
 suffix. Neither view decodes escapes. For `text_kind(n.kind())` nodes,
