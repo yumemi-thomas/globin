@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 306" role="img">
+<title>Globin wall time per 574 updates, including fallbacks</title>
+<rect width="680" height="306" rx="14" fill="#f5f7fa"/>
+<g font-family="Arial, sans-serif" fill="#182335">
+<text x="22" y="34" font-size="22" font-weight="bold">Time for 574 updates</text>
+<text x="22" y="59" font-size="16" fill="#49596c">287 edits and their undos · Includes full fallbacks · Lower is faster</text>
+<text x="22" y="91" font-size="18" font-weight="bold">Build the tree</text>
+<text x="22" y="121" font-size="17">Incremental</text>
+<rect x="134" y="103" width="191.33" height="24" rx="4" fill="#be3451"/>
+<text x="654" y="121" text-anchor="end" font-size="17" font-weight="bold">8.36 ms</text>
+<text x="22" y="153" font-size="17">Full reparse</text>
+<rect x="134" y="135" width="290.75" height="24" rx="4" fill="#5265a5"/>
+<text x="654" y="153" text-anchor="end" font-size="17" font-weight="bold">12.71 ms</text>
+<text x="22" y="201" font-size="18" font-weight="bold">Build and read every node and value</text>
+<text x="22" y="231" font-size="17">Incremental</text>
+<rect x="134" y="213" width="311.46" height="24" rx="4" fill="#be3451"/>
+<text x="654" y="231" text-anchor="end" font-size="17" font-weight="bold">13.61 ms</text>
+<text x="22" y="263" font-size="17">Full reparse</text>
+<rect x="134" y="245" width="413.00" height="24" rx="4" fill="#5265a5"/>
+<text x="654" y="263" text-anchor="end" font-size="17" font-weight="bold">18.05 ms</text>
+</g>
+</svg>

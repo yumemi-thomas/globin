@@ -34,6 +34,8 @@ A complete parse has no diagnostics and `stopped: false`. Exit code 1 indicates 
 
 ## Benchmarks
 
+### Full-file parsing
+
 On eight distinct files from the Oxc and Yuku benchmark suites, Globin averaged **1.65× the syntax parsing throughput of Oxc** and **1.43× that of Yuku**. The largest input, `typescript.js`, took 10.29 ms per parse.
 
 <p>
@@ -67,6 +69,27 @@ Each cell is the median of nine batch averages after warmup, with engine order r
 The parsers build different native trees. Globin can defer literal decoding. Oxc ran with identifier hashing, module records and regular expression parsing disabled. All nine cases passed separate checks for acceptance, source ranges, normalized tree structure and literal indexes. Results may vary with input, hardware and parser options.
 
 [Raw timings](docs/benchmarks/trials.csv) · [Chart generator](docs/benchmarks/charts.py) · [Oxc revision](https://github.com/oxc-project/oxc/tree/b601131626e273f9ccac0bc91c3d781f645a3b84) · [Yuku revision](https://github.com/yuku-toolchain/yuku/tree/5422d84fc38708e8628d504545e638ec19a969af)
+
+</details>
+
+### Incremental parsing
+
+Across 287 file changes from eight repositories, Globin took **34% less time** to update the syntax tree than to reparse each file from scratch. When the caller also read every node and value, the time saving was **25%**.
+
+<img src="docs/benchmarks/edits.svg" width="680" alt="Median time for 574 updates. Building trees took 8.36 ms incrementally versus 12.71 ms with full reparsing. Including a full tree read took 13.61 ms versus 18.05 ms.">
+
+Globin reused part of the tree on **203 of 574 updates**. The remaining 371 fell back to full parsing, and their entire cost is included. All 574 results matched a fresh parse, including node ranges, diagnostics and comment ownership.
+
+<details>
+<summary>How the edit benchmark works</summary>
+
+This comparison uses Globin for both strategies. It was recorded on the Apple M4 Pro under the earlier Rill name. We selected Git revisions where both versions of the file passed the three-parser syntax comparison. Each cycle applied every change once and then undid it, keeping a separate session for each file pair.
+
+Both strategies constructed the updated source from a byte range and replacement text, then built the tree with comments attached. The second workload also visited every node and read literal values. Initial parsing, file I/O and editor communication were outside the timer.
+
+Each bar shows the median time per 574-update cycle across 11 randomized rounds. Each round used two warmup cycles and four timed cycles. The percentages use the median paired time reduction across rounds.
+
+[Raw edit timings](docs/benchmarks/edits.csv) · [Chart generator](docs/benchmarks/charts.py)
 
 </details>
 
