@@ -32,6 +32,44 @@ Add `--json` for the tree and `--attach` to associate comments with nodes. File 
 
 A complete parse has no diagnostics and `stopped: false`. Exit code 1 indicates diagnostics or incomplete parsing. Exit code 2 indicates a command or I/O error.
 
+## Benchmarks
+
+On eight distinct files from the Oxc and Yuku benchmark suites, Globin averaged **1.65× the syntax parsing throughput of Oxc** and **1.43× that of Yuku**. The largest input, `typescript.js`, took 10.29 ms per parse.
+
+<p>
+  <img src="docs/benchmarks/throughput.svg" width="49%" alt="Relative throughput across eight files. Globin 1.65×, Yuku 1.15×, Oxc 1.00×.">
+  <img src="docs/benchmarks/latency.svg" width="49%" alt="Time to parse typescript.js. Globin 10.29 ms, Yuku 13.16 ms, Oxc 18.89 ms.">
+</p>
+
+Measured on an Apple M4 Pro using one thread, preloaded input and reusable storage. These figures cover full-file parsing with comment collection. They exclude file I/O, semantic checks, tree traversal and incremental edits.
+
+<details>
+<summary>Per-file timings and methodology</summary>
+
+Median time per parse in milliseconds. Lower is faster.
+
+| Input | Globin | Yuku 0.31.0 | Oxc 0.165.1 |
+| :--- | ---: | ---: | ---: |
+| App.tsx | 0.43476 | 0.59037 | 0.68731 |
+| RadixUIAdoptionSection.jsx | 0.00210 | 0.00467 | 0.00352 |
+| binder.ts | 0.14686 | 0.18964 | 0.22665 |
+| checker.ts | 3.39853 | 4.46150 | 5.53402 |
+| kitchen-sink.tsx | 1.37596 | 2.07676 | 2.12025 |
+| lib.dom.d.ts | 1.13043 | 1.71257 | 2.13329 |
+| react.development.js | 0.05836 | 0.07004 | 0.09098 |
+| react.js | 0.05953 | 0.07035 | 0.08813 |
+| typescript.js | 10.28860 | 13.16024 | 18.88989 |
+
+We ran all three parsers through the same native driver on macOS 27.2.1 using [Oxc’s five fixtures](https://github.com/oxc-project/oxc/blob/b601131626e273f9ccac0bc91c3d781f645a3b84/tasks/common/src/test_file.rs#L62-L78) and [Yuku’s four fixtures](https://github.com/yuku-toolchain/parser-benchmark-files/tree/e25ab06730f743838b2c693d2126ea0162a661c6). These are our measurements. The benchmarked Globin code ran under its earlier name, Rill, before the [public release](https://github.com/yumemi-thomas/globin/commit/04fedb4963f4fe1e03172178000a31f0a87c280a).
+
+Each cell is the median of nine batch averages after warmup, with engine order randomized in each round. We took the geometric mean of per-file throughput ratios, giving each distinct input equal weight. The two React files are byte-identical, so each gets half weight.
+
+The parsers build different native trees. Globin can defer literal decoding. Oxc ran with identifier hashing, module records and regular expression parsing disabled. All nine cases passed separate checks for acceptance, source ranges, normalized tree structure and literal indexes. Results may vary with input, hardware and parser options.
+
+[Raw timings](docs/benchmarks/trials.csv) · [Chart generator](docs/benchmarks/charts.py) · [Oxc revision](https://github.com/oxc-project/oxc/tree/b601131626e273f9ccac0bc91c3d781f645a3b84) · [Yuku revision](https://github.com/yuku-toolchain/yuku/tree/5422d84fc38708e8628d504545e638ec19a969af)
+
+</details>
+
 ## Incremental edits
 
 Pass `--edits` to keep a document in memory. Each line replaces a half-open byte range in the current revision. This example first creates a TypeScript document, then replaces `1` with `42`.

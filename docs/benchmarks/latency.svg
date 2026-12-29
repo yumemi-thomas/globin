@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 238" role="img">
+<title>Time to parse typescript.js — 8.21 MB · Lower is faster</title>
+<rect width="520" height="238" rx="14" fill="#f5f7fa"/>
+<g font-family="Arial, sans-serif" fill="#182335">
+<text x="20" y="35" font-size="22" font-weight="bold">Time to parse typescript.js</text>
+<text x="20" y="60" font-size="16" fill="#49596c">8.21 MB · Lower is faster</text>
+<text x="20" y="104" font-size="18">Globin</text>
+<rect x="91" y="83" width="163.40" height="28" rx="4" fill="#be3451"/>
+<text x="498" y="104" text-anchor="end" font-size="18" font-weight="bold">10.29 ms</text>
+<text x="20" y="154" font-size="18">Yuku</text>
+<rect x="91" y="133" width="209.00" height="28" rx="4" fill="#217b80"/>
+<text x="498" y="154" text-anchor="end" font-size="18" font-weight="bold">13.16 ms</text>
+<text x="20" y="204" font-size="18">Oxc</text>
+<rect x="91" y="183" width="300.00" height="28" rx="4" fill="#5265a5"/>
+<text x="498" y="204" text-anchor="end" font-size="18" font-weight="bold">18.89 ms</text>
+</g>
+</svg>
